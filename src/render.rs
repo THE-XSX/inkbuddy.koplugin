@@ -2168,6 +2168,8 @@ struct FbLayout {
     bpp: u32,
     stride_bytes: usize,
     invert_8bpp: bool,
+    is_hwtcon: bool,
+    swap_rb_32bpp: bool,
 }
 
 impl Default for FbLayout {
@@ -2178,6 +2180,8 @@ impl Default for FbLayout {
             bpp: 32,
             stride_bytes: (STRIDE_PX * 4) as usize,
             invert_8bpp: false,
+            is_hwtcon: false,
+            swap_rb_32bpp: false,
         }
     }
 }
@@ -2272,6 +2276,8 @@ fn query_fb_layout(file: &fs::File) -> FbLayout {
         bpp,
         stride_bytes,
         invert_8bpp: bpp == 8 && vinfo.grayscale == 2,
+        is_hwtcon: finfo.id.starts_with(b"hwtcon"),
+        swap_rb_32bpp: bpp == 32 && vinfo.red.offset == 16 && vinfo.blue.offset == 0,
     }
 }
 
@@ -2336,6 +2342,10 @@ struct FbDevice {
     mirror: Vec<u8>,
     #[cfg(unix)]
     map: Option<FbMapping>,
+    #[cfg(unix)]
+    hwtcon_marker: u32,
+    #[cfg(unix)]
+    last_hwtcon_marker: u32,
 }
 
 static FB_DEV: OnceLock<Mutex<FbDevice>> = OnceLock::new();
@@ -2350,13 +2360,18 @@ fn fb_device() -> &'static Mutex<FbDevice> {
     FB_DEV.get_or_init(|| {
         let (file, layout) = open_fb_and_layout();
         let mirror_len = layout.stride_bytes.saturating_mul(layout.fb_h as usize);
-        let mut dev = FbDevice {
+        let dev = FbDevice {
             file,
             layout,
             mirror: vec![255u8; mirror_len],
             #[cfg(unix)]
             map: None,
+            #[cfg(unix)]
+            hwtcon_marker: 1,
+            #[cfg(unix)]
+            last_hwtcon_marker: 0,
         };
+        let mut dev = dev;
         #[cfg(unix)]
         {
             if let Some(ref file) = dev.file {
@@ -2425,7 +2440,7 @@ fn copy_rect_to_buf(
     let stride = layout.stride_bytes;
 
     // Full-width 32bpp copy (whole screen): rows are contiguous on both sides.
-    if bpp == 32 && px0 == 0 && copy_w as usize == pm_w && stride == pm_w * 4 {
+    if bpp == 32 && !layout.swap_rb_32bpp && px0 == 0 && copy_w as usize == pm_w && stride == pm_w * 4 {
         let start_src = (py0 as usize) * pm_w * 4;
         let start_dst = (py0 as usize) * stride;
         let n = (copy_h as usize) * stride;
@@ -2442,8 +2457,19 @@ fn copy_rect_to_buf(
         if bpp == 32 {
             let row_bytes = copy_w as usize * 4;
             if s_row + row_bytes <= src.len() && d_row + row_bytes <= dst.len() {
-                dst[d_row..d_row + row_bytes]
-                    .copy_from_slice(&src[s_row..s_row + row_bytes]);
+                if layout.swap_rb_32bpp {
+                    for c in 0..copy_w as usize {
+                        let si = s_row + c * 4;
+                        let di = d_row + c * 4;
+                        dst[di] = src[si + 2];
+                        dst[di + 1] = src[si + 1];
+                        dst[di + 2] = src[si];
+                        dst[di + 3] = src[si + 3];
+                    }
+                } else {
+                    dst[d_row..d_row + row_bytes]
+                        .copy_from_slice(&src[s_row..s_row + row_bytes]);
+                }
             }
         } else {
             for c in 0..copy_w as usize {
@@ -2562,6 +2588,111 @@ pub fn write_framebuffer_rect(pm: &Pixmap, top: u32, left: u32, width: u32, heig
     write_framebuffer_rect_wave(pm, top, left, width, height, PartialWave::Gl16);
 }
 
+#[cfg(unix)]
+fn hwtcon_send_partial(
+    dev: &mut FbDevice,
+    top: u32,
+    left: u32,
+    width: u32,
+    height: u32,
+    wave: PartialWave,
+) -> bool {
+    use std::os::unix::io::AsRawFd;
+
+    if !dev.layout.is_hwtcon {
+        return false;
+    }
+    let Some(ref file) = dev.file else {
+        return false;
+    };
+
+    #[repr(C)]
+    struct HwtconRect {
+        top: u32,
+        left: u32,
+        width: u32,
+        height: u32,
+    }
+    #[repr(C)]
+    struct HwtconUpdateData {
+        update_region: HwtconRect,
+        waveform_mode: u32,
+        update_mode: u32,
+        update_marker: u32,
+        flags: u32,
+        dither_mode: i32,
+    }
+    #[repr(C)]
+    struct HwtconMarkerData {
+        update_marker: u32,
+        collision_test: u32,
+    }
+
+    const HWTCON_SEND_UPDATE: libc::c_ulong = 1076119086;
+    const HWTCON_WAIT_FOR_UPDATE_COMPLETE: libc::c_ulong = 3221767727;
+    const HWTCON_WAIT_FOR_UPDATE_SUBMISSION: libc::c_ulong = 1074021943;
+
+    let fd = file.as_raw_fd();
+    if matches!(wave, PartialWave::Gc16) && dev.last_hwtcon_marker != 0 {
+        let mut m = HwtconMarkerData {
+            update_marker: dev.last_hwtcon_marker,
+            collision_test: 0,
+        };
+        unsafe {
+            libc::ioctl(fd, HWTCON_WAIT_FOR_UPDATE_COMPLETE as _, &mut m as *mut HwtconMarkerData);
+        }
+    }
+
+    let marker = dev.hwtcon_marker;
+    dev.hwtcon_marker = dev.hwtcon_marker.wrapping_add(1).max(1);
+
+    let (waveform_mode, flags, dither_mode) = match wave {
+        PartialWave::Du => (1, 0, 0),
+        PartialWave::Gc16 => (2, 1, 0x100), // ORDERED
+        PartialWave::Gl16 => (3, 1, 0x100), // ORDERED
+        PartialWave::A2 => (6, 0, 0),
+    };
+
+    let mut data = HwtconUpdateData {
+        update_region: HwtconRect {
+            top,
+            left,
+            width,
+            height,
+        },
+        waveform_mode,
+        update_mode: 0, // UPDATE_MODE_PARTIAL
+        update_marker: marker,
+        flags,
+        dither_mode,
+    };
+
+    let rc = unsafe { libc::ioctl(fd, HWTCON_SEND_UPDATE as _, &mut data as *mut HwtconUpdateData) };
+    if rc != 0 {
+        return false;
+    }
+    dev.last_hwtcon_marker = marker;
+    if matches!(wave, PartialWave::Gl16 | PartialWave::Gc16) {
+        let mut m = marker;
+        unsafe {
+            libc::ioctl(fd, HWTCON_WAIT_FOR_UPDATE_SUBMISSION as _, &mut m as *mut u32);
+        }
+    }
+    true
+}
+
+#[cfg(not(unix))]
+fn hwtcon_send_partial(
+    _dev: &mut FbDevice,
+    _top: u32,
+    _left: u32,
+    _width: u32,
+    _height: u32,
+    _wave: PartialWave,
+) -> bool {
+    false
+}
+
 pub fn write_framebuffer_rect_wave(
     pm: &Pixmap,
     top: u32,
@@ -2593,14 +2724,20 @@ pub fn write_framebuffer_rect_wave(
         return;
     }
 
-    let (fb_top, fb_left, fb_w, fb_h) = {
+    let ((fb_top, fb_left, fb_w, fb_h), sent_direct) = {
         let mut guard = fb_device().lock().unwrap();
         let dev = &mut *guard;
         ensure_fb_open(dev);
-        blit_physical_rect(dev, pm, px0, py0, phys_w, phys_h)
+        let rect = blit_physical_rect(dev, pm, px0, py0, phys_w, phys_h);
+        let direct = if rect.2 > 0 && rect.3 > 0 {
+            hwtcon_send_partial(dev, rect.0, rect.1, rect.2, rect.3, wave)
+        } else {
+            true
+        };
+        (rect, direct)
     };
 
-    if fb_w == 0 || fb_h == 0 {
+    if fb_w == 0 || fb_h == 0 || sent_direct {
         return;
     }
     let rect_arg = format!("top={},left={},width={},height={}", fb_top, fb_left, fb_w, fb_h);

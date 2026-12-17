@@ -207,6 +207,9 @@ pub struct WorkModeConfig {
     /// User selected GIF file name (or path); stored in `/mnt/onboard/.adds/alpine/gifs/`.
     #[serde(default)]
     pub gif_path: String,
+    /// How GIFs are converted and refreshed on E-Ink (Dither / Quality / Crisp).
+    #[serde(default)]
+    pub gif_mode: crate::gif_stage::GifDisplayMode,
 }
 
 impl Default for WorkModeConfig {
@@ -227,6 +230,7 @@ impl Default for WorkModeConfig {
             pet_kind: PetKind::default(),
             hero_mode: HeroMode::Countdown,
             gif_path: String::new(),
+            gif_mode: crate::gif_stage::GifDisplayMode::default(),
         }
     }
 }
@@ -700,7 +704,8 @@ impl WorkRuntime {
     pub fn new(cfg: &WorkModeConfig, today: &str) -> Self {
         let now = Instant::now();
         let rem_m = cfg.reminder_interval_mins.max(1);
-        let (gif, gif_error) = crate::gif_stage::load_for_config(&cfg.gif_path);
+        let (gif, gif_error) =
+            crate::gif_stage::load_for_config_with_mode(&cfg.gif_path, cfg.gif_mode);
         Self {
             stats: WorkStats::load_for_date(today),
             knock_cursor: 0,
@@ -728,7 +733,8 @@ impl WorkRuntime {
     }
 
     pub fn reload_gif(&mut self, cfg: &WorkModeConfig) {
-        let (gif, gif_error) = crate::gif_stage::load_for_config(&cfg.gif_path);
+        let (gif, gif_error) =
+            crate::gif_stage::load_for_config_with_mode(&cfg.gif_path, cfg.gif_mode);
         self.gif = gif;
         self.gif_error = gif_error;
     }

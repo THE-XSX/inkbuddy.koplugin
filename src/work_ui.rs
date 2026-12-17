@@ -1,4 +1,4 @@
-use crate::gif_stage::{self, GifFileInfo, GIF_DIR, GIF_INNER_MAX_H, GIF_INNER_MAX_W};
+use crate::gif_stage::{self, GifDisplayMode, GifFileInfo, GIF_DIR, GIF_INNER_MAX_H, GIF_INNER_MAX_W};
 use crate::phone_server;
 use crate::render::{
     draw_battery_icon, draw_bold_cjk, draw_bold_num, draw_centered_bold_cjk,
@@ -185,6 +185,40 @@ pub(crate) fn draw_clock_footer_bar(pm: &mut Pixmap, fonts: &Fonts, work_enabled
 
 pub const RECT_FS_KEGEL_DOTS: (u32, u32, u32, u32) = (612, 110, 538, 120);
 
+pub fn gif_stage_dirty_rect(_cfg: &WorkModeConfig, rt: &WorkRuntime) -> Option<(u32, u32, u32, u32)> {
+    let full = crate::render::RECT_CLOCK_GIF;
+    let Some(ref gif) = rt.gif else {
+        return Some(full);
+    };
+    if gif.paused || rt.banner_reminder.is_some() {
+        return Some(full);
+    }
+    let Some((dx, dy, dw, dh)) = gif.current_dirty_logical_rect() else {
+        return None;
+    };
+    let r = clock_gif_stage_rect();
+    let inner_x = r.x + 12.0;
+    let inner_y = r.y + 12.0;
+    let fx = inner_x + ((GIF_INNER_MAX_W as f32 - gif.logical_width) * 0.5).max(0.0);
+    let fy = inner_y + ((GIF_INNER_MAX_H as f32 - gif.logical_height) * 0.5).max(0.0);
+    let pad = 2.0f32;
+    let x0 = (fx + dx - pad).floor().max(full.1 as f32) as u32;
+    let y0 = (fy + dy - pad).floor().max(full.0 as f32) as u32;
+    let x1 = (fx + dx + dw + pad)
+        .ceil()
+        .min((full.1 + full.2) as f32) as u32;
+    let y1 = (fy + dy + dh + pad)
+        .ceil()
+        .min((full.0 + full.3) as f32) as u32;
+    let w = x1.saturating_sub(x0);
+    let h = y1.saturating_sub(y0);
+    if w == 0 || h == 0 {
+        Some(full)
+    } else {
+        Some((y0, x0, w, h))
+    }
+}
+
 pub fn redraw_gif_stage_inplace(
     pm: &mut Pixmap,
     fonts: &Fonts,
@@ -197,6 +231,39 @@ pub fn redraw_gif_stage_inplace(
     }
     let prog = compute_work_progress(cfg, crate::weather::now_cn(), rt.stats.extra_salary_earned);
     draw_gif_stage(pm, fonts, cfg, rt, &prog);
+}
+
+/// Fast path for steady animation ticks: skips clearing the background when no overlay
+/// covers the stage, because `blit_frame_to_pixmap` overwrites every opaque pixel in place.
+pub fn redraw_gif_frame_inplace(
+    pm: &mut Pixmap,
+    fonts: &Fonts,
+    cfg: &WorkModeConfig,
+    rt: &WorkRuntime,
+) {
+    let Some(ref gif) = rt.gif else {
+        redraw_gif_stage_inplace(pm, fonts, cfg, rt);
+        return;
+    };
+    if gif.paused || rt.banner_reminder.is_some() {
+        redraw_gif_stage_inplace(pm, fonts, cfg, rt);
+        return;
+    }
+    let r = clock_gif_stage_rect();
+    let inner_x = r.x + 12.0;
+    let inner_y = r.y + 12.0;
+    let fx = inner_x + ((GIF_INNER_MAX_W as f32 - gif.logical_width) * 0.5).max(0.0);
+    let fy = inner_y + ((GIF_INNER_MAX_H as f32 - gif.logical_height) * 0.5).max(0.0);
+    gif_stage::blit_frame_to_pixmap(
+        pm,
+        gif.current_frame(),
+        gif.width,
+        gif.height,
+        fx,
+        fy,
+        gif.logical_width,
+        gif.logical_height,
+    );
 }
 
 pub fn redraw_hero_inplace(
@@ -578,19 +645,20 @@ fn draw_gif_stage(
 
     if let Some(ref gif) = rt.gif {
         // No frame line: let the GIF float directly on the paper background.
-        // Keep the region pure black/white so the fast A2 waveform reproduces it accurately.
-        fill_rect_fast(pm, r.x, r.y, r.w, r.h, PAPER);
         let inner_x = r.x + 12.0;
         let inner_y = r.y + 12.0;
-        let fx = inner_x + ((GIF_INNER_MAX_W as f32 - gif.width as f32) * 0.5).max(0.0);
-        let fy = inner_y + ((GIF_INNER_MAX_H as f32 - gif.height as f32) * 0.5).max(0.0);
+        let fx = inner_x + ((GIF_INNER_MAX_W as f32 - gif.logical_width) * 0.5).max(0.0);
+        let fy = inner_y + ((GIF_INNER_MAX_H as f32 - gif.logical_height) * 0.5).max(0.0);
+        fill_rect_fast(pm, r.x, r.y, r.w, r.h, PAPER);
         gif_stage::blit_frame_to_pixmap(
             pm,
             gif.current_frame(),
             gif.width,
             gif.height,
-            fx.round() as u32,
-            fy.round() as u32,
+            fx,
+            fy,
+            gif.logical_width,
+            gif.logical_height,
         );
         if gif.paused {
             let txt = "已暂停 · 轻点继续";
@@ -1133,6 +1201,7 @@ pub enum WorkSettingsHit {
     SalaryClear,
     GifRefresh,
     GifClear,
+    SetGifMode(GifDisplayMode),
     SelectGif(usize),
     GifPrevPage,
     GifNextPage,
@@ -1241,23 +1310,31 @@ fn list_page_rect(is_next: bool) -> RectF {
     }
 }
 
+fn gif_mode_chip_rect(idx: usize) -> RectF {
+    let lx = MARGIN + 108.0;
+    let total_w = CONTENT_W - 108.0;
+    let gap = 10.0;
+    let cw = (total_w - 2.0 * gap) / 3.0;
+    RectF::new(lx + (idx as f32) * (cw + gap), 264.0, cw, 42.0)
+}
+
 fn gif_refresh_btn_rect() -> RectF {
-    RectF::new(MARGIN, 298.0, 162.0, 44.0)
+    RectF::new(MARGIN, 316.0, 162.0, 42.0)
 }
 
 fn gif_clear_btn_rect() -> RectF {
-    RectF::new(MARGIN + 176.0, 298.0, 140.0, 44.0)
+    RectF::new(MARGIN + 176.0, 316.0, 140.0, 42.0)
 }
 
 fn gif_row_rect(row: usize) -> RectF {
-    RectF::new(MARGIN, 352.0 + (row as f32) * 82.0, CONTENT_W, 72.0)
+    RectF::new(MARGIN, 368.0 + (row as f32) * 76.0, CONTENT_W, 68.0)
 }
 
 fn gif_pager_rect(is_next: bool) -> RectF {
     if is_next {
-        RectF::new(WIDTH as f32 - MARGIN - 140.0, 770.0, 140.0, 44.0)
+        RectF::new(WIDTH as f32 - MARGIN - 140.0, 758.0, 140.0, 42.0)
     } else {
-        RectF::new(MARGIN, 770.0, 140.0, 44.0)
+        RectF::new(MARGIN, 758.0, 140.0, 42.0)
     }
 }
 
@@ -1558,35 +1635,63 @@ fn draw_gif_pagination(pm: &mut Pixmap, fonts: &Fonts, page: usize, total_pages:
     );
 }
 
+const GIF_MODES: [GifDisplayMode; 3] = [
+    GifDisplayMode::Dither,
+    GifDisplayMode::Quality,
+    GifDisplayMode::Crisp,
+];
+
 fn render_tab_gif(pm: &mut Pixmap, fonts: &Fonts, st: &WorkSettingsState) {
     let profile = gif_stage::device_profile();
-    fill_round_rect(pm, MARGIN, 166.0, CONTENT_W, 116.0, 14.0, Some(SURFACE), None);
+    fill_round_rect(pm, MARGIN, 162.0, CONTENT_W, 92.0, 14.0, Some(SURFACE), None);
     draw_bold_cjk(
         pm,
         fonts,
         22.0,
         MARGIN + 20.0,
-        centered_text_top(fonts, 22.0, 190.0),
+        centered_text_top(fonts, 22.0, 188.0),
         "GIF 动图",
         INK,
     );
-    let cap = format!("设备上限 {} fps · {}", profile.max_fps, profile.waveform);
+    let cap = if st.cfg.gif_mode == GifDisplayMode::Quality {
+        let tag = if profile.has_color { "彩色" } else { "灰阶" };
+        format!("{} · {} fps · GL16{}", profile.device_name, profile.quality_fps, tag)
+    } else {
+        format!("{} · {} fps · {}", profile.device_name, profile.max_fps, profile.waveform)
+    };
     let cw = measure_text(&fonts.cjk_bold, &fonts.bold, 14.0, &cap);
     draw_bold_cjk(
         pm,
         fonts,
         14.0,
         WIDTH as f32 - MARGIN - 20.0 - cw,
-        centered_text_top(fonts, 14.0, 190.0),
+        centered_text_top(fonts, 14.0, 188.0),
         &cap,
         INK_MUTED,
     );
-    let folder = format!("文件夹：{}", GIF_DIR);
-    let folder_fit = truncate_text(&fonts.cjk_bold, &fonts.bold, 14.0, &folder, CONTENT_W - 40.0);
-    draw_bold_cjk(pm, fonts, 14.0, MARGIN + 20.0, 218.0, &folder_fit, INK_SUB);
-    let hint = "把 .gif 文件通过 USB 放进上述文件夹，点刷新后选择；保存返回生效";
-    let hint_fit = truncate_text(&fonts.cjk_bold, &fonts.bold, 13.0, hint, CONTENT_W - 40.0);
-    draw_bold_cjk(pm, fonts, 13.0, MARGIN + 20.0, 248.0, &hint_fit, INK_MUTED);
+    let folder = format!("目录：{} · 放入 .gif 后点刷新，保存生效", GIF_DIR);
+    let folder_fit = truncate_text(&fonts.cjk_bold, &fonts.bold, 13.5, &folder, CONTENT_W - 40.0);
+    draw_bold_cjk(pm, fonts, 13.5, MARGIN + 20.0, 218.0, &folder_fit, INK_SUB);
+
+    draw_bold_cjk(
+        pm,
+        fonts,
+        17.0,
+        MARGIN + 4.0,
+        centered_text_top(fonts, 17.0, 285.0),
+        "显示效果",
+        INK_SUB,
+    );
+    for (i, &mode) in GIF_MODES.iter().enumerate() {
+        draw_choice_chip(
+            pm,
+            fonts,
+            gif_mode_chip_rect(i),
+            mode.label(profile.has_color),
+            st.cfg.gif_mode == mode,
+            16.0,
+        );
+    }
 
     let rbtn = gif_refresh_btn_rect();
     fill_round_rect(pm, rbtn.x, rbtn.y, rbtn.w, rbtn.h, 10.0, Some(INK), None);
@@ -1627,14 +1732,14 @@ fn render_tab_gif(pm: &mut Pixmap, fonts: &Fonts, st: &WorkSettingsState) {
 
     let total = st.gif_files.len();
     if total == 0 {
-        fill_round_rect(pm, MARGIN, 352.0, CONTENT_W, 200.0, 14.0, Some(SURFACE), None);
-        draw_centered_bold_cjk(pm, fonts, 20.0, MARGIN, 404.0, CONTENT_W, 30.0, "还没有 GIF 文件", INK_SUB);
+        fill_round_rect(pm, MARGIN, 368.0, CONTENT_W, 200.0, 14.0, Some(SURFACE), None);
+        draw_centered_bold_cjk(pm, fonts, 20.0, MARGIN, 420.0, CONTENT_W, 30.0, "还没有 GIF 文件", INK_SUB);
         draw_centered_bold_cjk(
             pm,
             fonts,
             15.0,
             MARGIN,
-            440.0,
+            456.0,
             CONTENT_W,
             24.0,
             "把 .gif 放进上面的文件夹",
@@ -1645,7 +1750,7 @@ fn render_tab_gif(pm: &mut Pixmap, fonts: &Fonts, st: &WorkSettingsState) {
             fonts,
             15.0,
             MARGIN,
-            468.0,
+            484.0,
             CONTENT_W,
             24.0,
             "然后点「刷新 GIF 列表」",
@@ -1666,7 +1771,7 @@ fn render_tab_gif(pm: &mut Pixmap, fonts: &Fonts, st: &WorkSettingsState) {
                 fill_round_rect(pm, rr.x, rr.y, rr.w, rr.h, 14.0, Some(SURFACE), None);
             }
             let icon_x = rr.x + 16.0;
-            let icon_y = rr.y + 19.0;
+            let icon_y = rr.y + 17.0;
             fill_round_rect(pm, icon_x, icon_y, 44.0, 34.0, 8.0, Some(PAPER), None);
             draw_centered_bold_cjk(pm, fonts, 12.0, icon_x, icon_y, 44.0, 34.0, "GIF", INK);
             let text_x = rr.x + 76.0;
@@ -1683,7 +1788,7 @@ fn render_tab_gif(pm: &mut Pixmap, fonts: &Fonts, st: &WorkSettingsState) {
                 fonts,
                 19.0,
                 text_x,
-                centered_text_top(fonts, 19.0, rr.y + 26.0),
+                centered_text_top(fonts, 19.0, rr.y + 24.0),
                 &name,
                 if selected { PAPER } else { INK },
             );
@@ -1697,7 +1802,7 @@ fn render_tab_gif(pm: &mut Pixmap, fonts: &Fonts, st: &WorkSettingsState) {
                 fonts,
                 13.0,
                 text_x,
-                centered_text_top(fonts, 13.0, rr.y + 51.0),
+                centered_text_top(fonts, 13.0, rr.y + 48.0),
                 &size_txt,
                 if selected { 208 } else { INK_MUTED },
             );
@@ -1723,7 +1828,7 @@ fn render_tab_gif(pm: &mut Pixmap, fonts: &Fonts, st: &WorkSettingsState) {
         fonts,
         13.0,
         MARGIN,
-        898.0,
+        894.0,
         CONTENT_W,
         22.0,
         "选择后点右上角「保存返回」生效 · 帧率自动按设备局刷上限优化",
@@ -2159,6 +2264,11 @@ pub fn hit_test_work_settings(sx: u32, sy: u32, st: &WorkSettingsState) -> Optio
             }
         }
         SettingsTab::Gif => {
+            for (i, &mode) in GIF_MODES.iter().enumerate() {
+                if gif_mode_chip_rect(i).contains(x, y) {
+                    return Some(WorkSettingsHit::SetGifMode(mode));
+                }
+            }
             if gif_refresh_btn_rect().contains(x, y) {
                 return Some(WorkSettingsHit::GifRefresh);
             }
@@ -2328,6 +2438,11 @@ pub fn apply_work_settings_hit(st: &mut WorkSettingsState, hit: WorkSettingsHit)
         WorkSettingsHit::GifClear => {
             st.cfg.gif_path.clear();
             st.status_msg = "已清除 GIF 选择".to_string();
+        }
+        WorkSettingsHit::SetGifMode(mode) => {
+            st.cfg.gif_mode = mode;
+            let has_color = gif_stage::device_profile().has_color;
+            st.status_msg = format!("已切换为「{}」，保存返回生效", mode.label(has_color));
         }
         WorkSettingsHit::SelectGif(idx) => {
             if let Some(info) = st.gif_files.get(idx).cloned() {
@@ -2504,5 +2619,15 @@ mod tests {
         assert_eq!(h_st, WorkSettingsHit::ToggleStealthMode);
         apply_work_settings_hit(&mut st, h_st);
         assert!(st.cfg.stealth_mode);
+
+        let (gt_x, gt_y) = center(seg_tab_rect(1));
+        let h_gt = hit_test_work_settings(gt_x, gt_y, &st).unwrap();
+        apply_work_settings_hit(&mut st, h_gt);
+        assert_eq!(st.tab, SettingsTab::Gif);
+        let (mx, my) = center(gif_mode_chip_rect(1));
+        let h_mode = hit_test_work_settings(mx, my, &st).unwrap();
+        assert_eq!(h_mode, WorkSettingsHit::SetGifMode(GifDisplayMode::Quality));
+        apply_work_settings_hit(&mut st, h_mode);
+        assert_eq!(st.cfg.gif_mode, GifDisplayMode::Quality);
     }
 }

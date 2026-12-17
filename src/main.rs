@@ -382,7 +382,7 @@ fn main() {
         let now = Instant::now();
         let min_deadline = |acc: i32, target: Instant| -> i32 {
             let d = target.saturating_duration_since(now).as_millis().min(i32::MAX as u128) as i32;
-            acc.min(d.max(20))
+            acc.min(d.max(1))
         };
 
         match screen {
@@ -1215,13 +1215,7 @@ fn main() {
                             if let Some(ref mut gif) = runtime.gif {
                                 if gif.advance_if_due(now_inst) {
                                     gif_advanced = true;
-                                    gif_wave = if runtime.banner_reminder.is_some()
-                                        && work_cfg.reminder_style == ReminderStyle::Banner
-                                    {
-                                        PartialWave::Gl16
-                                    } else {
-                                        gif.current_wave()
-                                    };
+                                    gif_wave = gif.current_wave();
                                 }
                             }
                         } else if clear_toast_only {
@@ -1262,8 +1256,13 @@ fn main() {
                                 write_fb_rect_tuple_wave(&canvas, RECT_CLOCK_GIF, PartialWave::Gl16);
                             }
                             if gif_advanced && !need_reminder_redraw {
-                                work_ui::redraw_gif_stage_inplace(&mut canvas, &fonts, &work_cfg, &runtime);
-                                write_fb_rect_tuple_wave(&canvas, RECT_CLOCK_GIF, gif_wave);
+                                if let Some(dirty) = work_ui::gif_stage_dirty_rect(&work_cfg, &runtime) {
+                                    work_ui::redraw_gif_frame_inplace(&mut canvas, &fonts, &work_cfg, &runtime);
+                                    write_fb_rect_tuple_wave(&canvas, dirty, gif_wave);
+                                }
+                                if let Some(ref mut gif) = runtime.gif {
+                                    gif.force_full_next = false;
+                                }
                             }
                         }
 
