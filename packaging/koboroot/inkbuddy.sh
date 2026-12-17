@@ -178,13 +178,31 @@ if ! pkill -0 koreader; then
                 _st=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
                 printf '%s\n' "${_st##*) }" | awk '{print $20}'
             }
+            _clean_preload=""
+            if [ -n "${LD_PRELOAD:-}" ]; then
+                _old_ifs=$IFS
+                IFS=':'
+                for _p in $LD_PRELOAD; do
+                    case "$_p" in
+                        ''|*libkobo-wmt-handoff-v2.so) ;;
+                        *) _clean_preload="${_clean_preload:+${_clean_preload}:}$_p" ;;
+                    esac
+                done
+                IFS=$_old_ifs
+                if [ -n "$_clean_preload" ]; then export LD_PRELOAD="$_clean_preload"; else unset LD_PRELOAD; fi
+            fi
             _mtk_handoff_so=""
-            for _cand in "/mnt/onboard/.adds/koreader/libs/libkobo-wmt-handoff-v2.so" "/mnt/onboard/.adds/alpine/libkobo-wmt-handoff-v2.so"; do
-                if [ -r "$_cand" ]; then
-                    _mtk_handoff_so="$_cand"
-                    break
-                fi
-            done
+            if [ -r /mnt/onboard/.adds/koreader/libs/libkobo-wmt-handoff-v2.so ]; then
+                _mtk_handoff_so=/mnt/onboard/.adds/koreader/libs/libkobo-wmt-handoff-v2.so
+            else
+                for _cand in "/mnt/onboard/.adds/alpine/libkobo-wmt-handoff-v2.so"; do
+                    if [ -r "$_cand" ] && cp -f "$_cand" /tmp/libkobo-wmt-handoff-v2.so 2>/dev/null; then
+                        chmod 755 /tmp/libkobo-wmt-handoff-v2.so 2>/dev/null || true
+                        _mtk_handoff_so=/tmp/libkobo-wmt-handoff-v2.so
+                        break
+                    fi
+                done
+            fi
             _mtk_rebind_sh=""
             for _cand in "/mnt/onboard/.adds/koreader/mtk-bt-rebind.sh" "/mnt/onboard/.adds/alpine/mtk-bt-rebind.sh"; do
                 if [ -x "$_cand" ]; then
@@ -200,7 +218,7 @@ if ! pkill -0 koreader; then
             if [ -n "$_mtk_handoff_so" ]; then
                 KOREADER_MTK_HANDOFF=1 KOREADER_MTK_PSM_PID="$(pidof -s mtk_stp_psm)" \
                 KOREADER_MTK_BTM_PID="$(pidof -s mtk_stp_btm)" KOREADER_MTK_LAUNCHER_PID="$(pidof -s wmt_launcher)" \
-                LD_PRELOAD="${_mtk_handoff_so}${LD_PRELOAD:+:$LD_PRELOAD}" /usr/local/Kobo/nickel -platform kobo -skipFontLoad &
+                LD_PRELOAD="${_mtk_handoff_so}${_clean_preload:+:$_clean_preload}" /usr/local/Kobo/nickel -platform kobo -skipFontLoad &
             else
                 /usr/local/Kobo/nickel -platform kobo -skipFontLoad &
             fi
