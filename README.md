@@ -10,8 +10,8 @@
 
 点击下方链接即可在浏览器中直接打开 **InkBuddy 交互宣传片 & 真实比例 Kobo 模拟器**（支持自动播放 6 幕宣传片，也可直接点击屏幕内的木鱼、宠物切换、QWERTY 键盘与健康打卡圆点）：
 
-- 🌐 **网页在线交互（即点即开）**：[点击进入 InkBuddy 交互宣传片](https://htmlpreview.github.io/?https://github.com/THE-XSX/InkBuddy/blob/main/docs/index.html)
-- 📦 **KOReader 插件直装包下载**：[国内加速下载 inkbuddy.koplugin.zip](https://gh-proxy.com/https://github.com/THE-XSX/InkBuddy/releases/latest/download/inkbuddy.koplugin.zip) / [GitHub Releases](https://github.com/THE-XSX/InkBuddy/releases/latest/download/inkbuddy.koplugin.zip)
+- 🌐 **网页在线交互（即点即开）**：[点击进入 InkBuddy 交互宣传片](https://htmlpreview.github.io/?https://github.com/THE-XSX/inkbuddy.koplugin/blob/main/docs/index.html)
+- 📦 **KOReader 插件直装包下载**：[国内加速下载 inkbuddy.koplugin.zip](https://gh-proxy.com/https://github.com/THE-XSX/inkbuddy.koplugin/releases/latest/download/inkbuddy.koplugin.zip) / [GitHub Releases](https://github.com/THE-XSX/inkbuddy.koplugin/releases/latest/download/inkbuddy.koplugin.zip)
 
 ---
 
@@ -159,7 +159,7 @@ python scripts/package_release.py
 
 无需 `KoboRoot.tgz`、无需 NickelMenu、也不用重启 Kobo（`inkbuddy.koplugin.zip` 已内置 `inkbuddy` 二进制）：
 
-1. 下载 [inkbuddy.koplugin.zip（国内加速）](https://gh-proxy.com/https://github.com/THE-XSX/InkBuddy/releases/latest/download/inkbuddy.koplugin.zip)（或从 [GitHub Releases](https://github.com/THE-XSX/InkBuddy/releases/latest/download/inkbuddy.koplugin.zip) 下载），直接解压到设备 `.adds/koreader/plugins/`，确保目录结构为：
+1. 下载 [inkbuddy.koplugin.zip（国内加速）](https://gh-proxy.com/https://github.com/THE-XSX/inkbuddy.koplugin/releases/latest/download/inkbuddy.koplugin.zip)（或从 [GitHub Releases](https://github.com/THE-XSX/inkbuddy.koplugin/releases/latest/download/inkbuddy.koplugin.zip) 下载），直接解压到设备 `.adds/koreader/plugins/`，确保目录结构为：
    ```text
    .adds/koreader/plugins/inkbuddy.koplugin/
    ├── _meta.lua
@@ -172,7 +172,7 @@ python scripts/package_release.py
 ### 方式二：使用 `KoboRoot.tgz` 一键安装（原生 NickelMenu 入口）
 
 1. 确保设备已安装 **KOReader** 与 **NickelMenu**。
-2. 从 [GitHub Releases](https://github.com/THE-XSX/InkBuddy/releases/latest/download/KoboRoot.tgz)（或[国内加速下载](https://gh-proxy.com/https://github.com/THE-XSX/InkBuddy/releases/latest/download/KoboRoot.tgz)）下载 `KoboRoot.tgz`（**不要在电脑上解压**）。
+2. 从 [GitHub Releases](https://github.com/THE-XSX/inkbuddy.koplugin/releases/latest/download/KoboRoot.tgz)（或[国内加速下载](https://gh-proxy.com/https://github.com/THE-XSX/inkbuddy.koplugin/releases/latest/download/KoboRoot.tgz)）下载 `KoboRoot.tgz`（**不要在电脑上解压**）。
 3. 将 Kobo 通过 USB 连接电脑，把 `KoboRoot.tgz` 放入设备根目录下的隐藏文件夹 `.kobo/` 中（即 `.kobo/KoboRoot.tgz`）。
 4. 安全弹出并拔掉数据线，Kobo 会自动重启完成安装，并在主界面 NickelMenu 菜单中自动生成「`InkBuddy 墨捏牛`」入口（不会覆盖已有个人配置与统计数据）。
 
