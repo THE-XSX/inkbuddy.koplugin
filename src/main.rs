@@ -1,5 +1,8 @@
+mod device;
+mod gif_stage;
 mod input;
 mod pets;
+mod phone_server;
 mod render;
 mod weather;
 mod work_mode;
@@ -11,9 +14,8 @@ use render::{
     flash_button_feedback, hit_test_edit, render_city_edit, render_clock_dashboard_with_work,
     render_dashboard, write_framebuffer, write_framebuffer_rect_wave, EditHit, EditState, Fonts,
     FooterBtn, PartialWave, RefreshMode, DASH_FOOTER_MIN_Y, DASH_HEADER_MAX_X, DASH_HEADER_MAX_Y,
-    RECT_CLOCK_PET, RECT_CLOCK_REMINDER, RECT_CLOCK_TOAST, RECT_FS_TIMER, RECT_HERO_FULL,
-    RECT_HERO_SALARY, RECT_IP_STATUS, RECT_MANUAL_HEADER_AND_BODY, RECT_MANUAL_MIDDLE,
-    RECT_RESULTS_ONLY, RECT_SEARCH_BAR,
+    RECT_CLOCK_GIF, RECT_CLOCK_TOAST, RECT_FS_TIMER, RECT_HERO_FULL, RECT_IP_STATUS,
+    RECT_MANUAL_HEADER_AND_BODY, RECT_MANUAL_MIDDLE, RECT_RESULTS_ONLY, RECT_SEARCH_BAR,
 };
 use work_mode::{
     compute_work_progress, get_reminder_display_copy, FullscreenMode, HeroMode, ReminderItem,
@@ -22,7 +24,7 @@ use work_mode::{
 use work_ui::{
     apply_work_settings_hit, hit_test_clock, hit_test_fullscreen_reminder, hit_test_work_settings,
     render_fullscreen_reminder, render_work_settings, ClockHit, ClockWorkView, FullscreenHit,
-    SettingsAction, WorkSettingsHit, WorkSettingsState,
+    SettingsAction, SettingsTab, WorkSettingsHit, WorkSettingsState,
 };
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -220,8 +222,12 @@ fn main() {
         let today = format!("{:04}-{:02}-{:02}", now.year(), now.month(), now.day());
         let mut wcfg = cfg.work_mode.clone();
         wcfg.monthly_salary = 15000.0;
+        if wcfg.gif_path.trim().is_empty()
+            && std::path::Path::new("/mnt/onboard/.adds/alpine/gifs/demo.gif").is_file()
+        {
+            wcfg.gif_path = "demo.gif".to_string();
+        }
         let mut wrt = WorkRuntime::new(&wcfg, &today);
-        wrt.trigger_knock(&wcfg, now, true);
         wrt.trigger_next_reminder(&wcfg);
         let pm_clk1 = render_clock_dashboard_with_work(
             &fonts,
@@ -248,6 +254,9 @@ fn main() {
         println!("Dumped weather UI PNGs to {}", out_dir);
         return;
     }
+
+    gif_stage::ensure_gif_dir();
+    phone_server::start();
 
     let fonts = match Fonts::load() {
         Ok(f) => Arc::new(f),
@@ -377,7 +386,14 @@ fn main() {
         };
 
         match screen {
-            ScreenState::Dashboard | ScreenState::CityEdit(_) | ScreenState::WorkSettings { .. } => -1,
+            ScreenState::Dashboard | ScreenState::CityEdit(_) => -1,
+            ScreenState::WorkSettings { state, .. } => {
+                if state.tab == SettingsTab::Phone {
+                    400
+                } else {
+                    -1
+                }
+            }
             ScreenState::Clock {
                 toast_deadline,
                 work_cfg,
@@ -389,14 +405,20 @@ fn main() {
                     ms = min_deadline(ms, *td);
                 }
                 if work_cfg.enabled {
-                    if let Some(ae) = runtime.knock_anim_until {
-                        ms = min_deadline(ms, ae);
+                    if toast_deadline.is_none() {
+                        if let Some(ref gif) = runtime.gif {
+                            if let Some(d) = gif.next_deadline() {
+                                ms = min_deadline(ms, d);
+                            }
+                        }
                     }
-                    ms = min_deadline(ms, runtime.next_knock_at);
                     if let Some(bu) = runtime.banner_until {
                         ms = min_deadline(ms, bu);
                     }
                     ms = min_deadline(ms, runtime.next_reminder_at);
+                    if phone_server::is_running() {
+                        ms = ms.min(600);
+                    }
                 }
                 ms
             }
@@ -605,26 +627,12 @@ fn main() {
                             write_framebuffer(&pm, RefreshMode::Flash);
                             ScreenState::WorkSettings { state: st, runtime }
                         }
-                        ClockHit::CycleReminder => {
-                            runtime.trigger_next_reminder(&work_cfg);
-                            if work_cfg.reminder_style == ReminderStyle::Fullscreen {
-                                let fs_canvas = render_fullscreen_reminder(&fonts, &work_cfg, &runtime, now);
-                                write_framebuffer(&fs_canvas, RefreshMode::Flash);
-                                ScreenState::FullscreenReminder {
-                                    last_minute: now.minute(),
-                                    work_cfg,
-                                    runtime,
-                                    canvas: fs_canvas,
-                                }
-                            } else {
-                                work_ui::redraw_reminder_strip_inplace(
-                                    &mut canvas,
-                                    &fonts,
-                                    &work_cfg,
-                                    &runtime,
-                                    now,
-                                );
-                                write_fb_rect_tuple_wave(&canvas, RECT_CLOCK_REMINDER, PartialWave::Gl16);
+                        ClockHit::GifTap => {
+                            if let Some(ref mut gif) = runtime.gif {
+                                gif.toggle_pause(Instant::now());
+                                toast_deadline = None;
+                                work_ui::redraw_gif_stage_inplace(&mut canvas, &fonts, &work_cfg, &runtime);
+                                write_fb_rect_tuple_wave(&canvas, RECT_CLOCK_GIF, PartialWave::Gl16);
                                 ScreenState::Clock {
                                     toast_deadline,
                                     last_minute,
@@ -632,28 +640,12 @@ fn main() {
                                     runtime,
                                     canvas,
                                 }
-                            }
-                        }
-                        ClockHit::ManualKnock => {
-                            let salary_hit = runtime.trigger_knock(&work_cfg, now, true);
-                            toast_deadline = None;
-                            work_ui::redraw_pet_stage_inplace(&mut canvas, &fonts, &work_cfg, &runtime);
-                            write_fb_rect_tuple_wave(&canvas, RECT_CLOCK_PET, PartialWave::Gl16);
-                            if salary_hit && work_cfg.monthly_salary > 0.0 {
-                                work_ui::redraw_hero_inplace(&mut canvas, &fonts, &work_cfg, &runtime, now);
-                                let rect = if work_cfg.hero_mode == HeroMode::Countdown {
-                                    RECT_HERO_SALARY
-                                } else {
-                                    RECT_HERO_FULL
-                                };
-                                write_fb_rect_tuple_wave(&canvas, rect, PartialWave::Gl16);
-                            }
-                            ScreenState::Clock {
-                                toast_deadline,
-                                last_minute,
-                                work_cfg,
-                                runtime,
-                                canvas,
+                            } else {
+                                let st = WorkSettingsState::from_config_tab(&work_cfg, SettingsTab::Gif);
+                                let pm = render_work_settings(&fonts, &st);
+                                write_framebuffer(&pm, RefreshMode::Flash);
+                                screen = Some(ScreenState::WorkSettings { state: st, runtime });
+                                return Some(-1);
                             }
                         }
                     }
@@ -801,6 +793,7 @@ fn main() {
                                 let today = format!("{:04}-{:02}-{:02}", now.year(), now.month(), now.day());
                                 runtime.stats.ensure_date(&today);
                                 runtime.reset_schedules(&cfg.work_mode);
+                                runtime.reload_gif(&cfg.work_mode);
 
                                 if preview_reminder {
                                     runtime.trigger_next_reminder(&cfg.work_mode);
@@ -1113,7 +1106,7 @@ fn main() {
                 ScreenState::Clock {
                     mut toast_deadline,
                     mut last_minute,
-                    work_cfg,
+                    mut work_cfg,
                     mut runtime,
                     mut canvas,
                 } => {
@@ -1124,8 +1117,6 @@ fn main() {
 
                     let mut need_redraw_full = false;
                     let mut clear_toast_only = false;
-                    let mut need_pet_redraw = false;
-                    let mut need_salary_redraw = false;
                     let mut need_reminder_redraw = false;
                     let mut enter_fullscreen = false;
 
@@ -1140,6 +1131,38 @@ fn main() {
                     if cur_min != last_minute {
                         last_minute = cur_min;
                         need_redraw_full = true;
+                    }
+
+                    let phone_actions = phone_server::take_actions();
+                    if !phone_actions.is_empty() {
+                        let mut cfg = read_config();
+                        let mut dirty = false;
+                        for act in phone_actions {
+                            match act {
+                                phone_server::PhoneAction::GifSelected { name } => {
+                                    work_cfg.gif_path = name.clone();
+                                    cfg.work_mode.gif_path = name;
+                                    dirty = true;
+                                }
+                                phone_server::PhoneAction::ReminderAdded { label, text } => {
+                                    let item = ReminderItem {
+                                        kind: ReminderKind::Custom,
+                                        label,
+                                        text,
+                                        enabled: true,
+                                    };
+                                    work_cfg.reminders.push(item.clone());
+                                    cfg.work_mode.reminders.push(item);
+                                    dirty = true;
+                                }
+                                phone_server::PhoneAction::Notice => {}
+                            }
+                        }
+                        if dirty {
+                            save_config(&cfg);
+                            runtime.reload_gif(&work_cfg);
+                            need_redraw_full = true;
+                        }
                     }
 
                     if work_cfg.enabled {
@@ -1159,21 +1182,6 @@ fn main() {
                             enter_fullscreen = true;
                         } else {
                             runtime.last_phase = Some(prog.phase);
-
-                            if let Some(anim_end) = runtime.knock_anim_until {
-                                if now_inst >= anim_end {
-                                    runtime.knock_active = false;
-                                    runtime.knock_anim_until = None;
-                                    need_pet_redraw = true;
-                                }
-                            }
-                            if now_inst >= runtime.next_knock_at {
-                                let sal_hit = runtime.trigger_knock(&work_cfg, now_dt, false);
-                                need_pet_redraw = true;
-                                if sal_hit && work_cfg.monthly_salary > 0.0 {
-                                    need_salary_redraw = true;
-                                }
-                            }
                             if let Some(rem_end) = runtime.banner_until {
                                 if now_inst >= rem_end {
                                     runtime.dismiss_banner();
@@ -1201,6 +1209,27 @@ fn main() {
                             canvas: fs_canvas,
                         }
                     } else {
+                        let mut gif_advanced = false;
+                        let mut gif_wave = PartialWave::A2;
+                        if work_cfg.enabled && toast_deadline.is_none() && !clear_toast_only {
+                            if let Some(ref mut gif) = runtime.gif {
+                                if gif.advance_if_due(now_inst) {
+                                    gif_advanced = true;
+                                    gif_wave = if runtime.banner_reminder.is_some()
+                                        && work_cfg.reminder_style == ReminderStyle::Banner
+                                    {
+                                        PartialWave::Gl16
+                                    } else {
+                                        gif.current_wave()
+                                    };
+                                }
+                            }
+                        } else if clear_toast_only {
+                            if let Some(ref mut gif) = runtime.gif {
+                                gif.resync(now_inst);
+                            }
+                        }
+
                         if need_redraw_full {
                             let sl = shared_loc.lock().unwrap();
                             let city = sl.city.clone();
@@ -1224,38 +1253,17 @@ fn main() {
                             };
                             write_framebuffer(&canvas, mode);
                         } else {
-                            if need_pet_redraw {
-                                toast_deadline = None;
-                                work_ui::redraw_pet_stage_inplace(&mut canvas, &fonts, &work_cfg, &runtime);
-                                write_fb_rect_tuple_wave(&canvas, RECT_CLOCK_PET, PartialWave::Gl16);
-                            } else if clear_toast_only {
-                                work_ui::redraw_pet_stage_inplace(&mut canvas, &fonts, &work_cfg, &runtime);
+                            if clear_toast_only {
+                                work_ui::redraw_gif_stage_inplace(&mut canvas, &fonts, &work_cfg, &runtime);
                                 write_fb_rect_tuple_wave(&canvas, RECT_CLOCK_TOAST, PartialWave::Gl16);
                             }
-                            if need_salary_redraw {
-                                work_ui::redraw_hero_inplace(
-                                    &mut canvas,
-                                    &fonts,
-                                    &work_cfg,
-                                    &runtime,
-                                    now_dt,
-                                );
-                                let rect = if work_cfg.hero_mode == HeroMode::Countdown {
-                                    RECT_HERO_SALARY
-                                } else {
-                                    RECT_HERO_FULL
-                                };
-                                write_fb_rect_tuple_wave(&canvas, rect, PartialWave::Gl16);
-                            }
                             if need_reminder_redraw {
-                                work_ui::redraw_reminder_strip_inplace(
-                                    &mut canvas,
-                                    &fonts,
-                                    &work_cfg,
-                                    &runtime,
-                                    now_dt,
-                                );
-                                write_fb_rect_tuple_wave(&canvas, RECT_CLOCK_REMINDER, PartialWave::Gl16);
+                                work_ui::redraw_gif_stage_inplace(&mut canvas, &fonts, &work_cfg, &runtime);
+                                write_fb_rect_tuple_wave(&canvas, RECT_CLOCK_GIF, PartialWave::Gl16);
+                            }
+                            if gif_advanced && !need_reminder_redraw {
+                                work_ui::redraw_gif_stage_inplace(&mut canvas, &fonts, &work_cfg, &runtime);
+                                write_fb_rect_tuple_wave(&canvas, RECT_CLOCK_GIF, gif_wave);
                             }
                         }
 
@@ -1300,6 +1308,9 @@ fn main() {
                     }
 
                     if return_to_clock {
+                        if let Some(ref mut gif) = runtime.gif {
+                            gif.resync(now_inst);
+                        }
                         let sl = shared_loc.lock().unwrap();
                         let city = sl.city.clone();
                         drop(sl);
@@ -1335,6 +1346,40 @@ fn main() {
                             canvas,
                         }
                     }
+                }
+                ScreenState::WorkSettings { mut state, runtime } => {
+                    let actions = phone_server::take_actions();
+                    if !actions.is_empty() {
+                        let mut cfg = read_config();
+                        let mut dirty = false;
+                        for act in actions {
+                            match act {
+                                phone_server::PhoneAction::GifSelected { name } => {
+                                    state.cfg.gif_path = name;
+                                    dirty = true;
+                                }
+                                phone_server::PhoneAction::ReminderAdded { label, text } => {
+                                    state.cfg.reminders.push(ReminderItem {
+                                        kind: ReminderKind::Custom,
+                                        label,
+                                        text,
+                                        enabled: true,
+                                    });
+                                    dirty = true;
+                                }
+                                phone_server::PhoneAction::Notice => {}
+                            }
+                        }
+                        if dirty {
+                            state.refresh_gif_files();
+                            cfg.work_mode = state.cfg.clone();
+                            cfg.work_mode.sanitize();
+                            save_config(&cfg);
+                        }
+                        let pm = render_work_settings(&fonts, &state);
+                        write_framebuffer(&pm, RefreshMode::Gc16);
+                    }
+                    ScreenState::WorkSettings { state, runtime }
                 }
                 other => other,
             };

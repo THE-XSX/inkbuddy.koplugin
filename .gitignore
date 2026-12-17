@@ -12,6 +12,7 @@
 # Local UI dumps and test screenshots
 /*.png
 !/docs/images/*.png
+/*_preview.html
 /ui_shots/
 /ui_test_out/
 
@@ -20,6 +21,12 @@ weather_config.json
 loc_cache.json
 weather_cache.json
 work_stats.json
+*.log
+
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
 
 # Environment and secrets
 .env

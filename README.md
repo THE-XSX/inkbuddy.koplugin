@@ -1,8 +1,8 @@
 # InkBuddy · 墨捏牛
 
-**InkBuddy（墨捏牛）** 是一个专为 **Kobo 墨水屏阅读器** 打造的纯 Rust 桌面天气看板与桌面时钟伴侣应用（默认适配 `758×1024` 分辨率,当前只在Kobo Nia中使用测试过-2026/12/01）。
+**InkBuddy（墨捏牛）** 是一个专为 **Kobo 墨水屏阅读器** 打造的纯 Rust 桌面天气看板与桌面时钟伴侣应用（以 `758×1024` 为逻辑布局基准，运行时自动检测屏幕分辨率并直出渲染，兼容 Kobo Nia `758×1024` 与 Kobo Libra Colour `1264×1680`）。
 
-应用直接渲染灰度位图并写入 Linux Framebuffer（`/dev/fb0`），结合 `fbink` 实现针对 E-Ink 屏幕优化的局部刷新与全刷去残影体验，同时内置可触控的城市切换、桌面时钟以及趣味「牛马模式」（下班倒计时、实时日薪估算、木鱼敲击桌宠与健康提醒）。
+应用直接渲染灰度位图并写入 Linux Framebuffer（`/dev/fb0`），结合 `fbink` 实现针对 E-Ink 屏幕优化的局部刷新与全刷去残影体验，同时内置可触控的城市切换、桌面时钟以及简洁的「牛马模式」（下班倒计时、实时日薪估算、可自定义 GIF 动图区域与健康提醒）。
 
 ---
 
@@ -17,20 +17,20 @@
 
 ## 界面示意图
 
-以下截图均为项目内置渲染引擎实机渲染输出（`758×1024` 灰度 PNG）：
+以下截图均为项目内置渲染引擎在 `758×1024` 逻辑分辨率下的预览输出（实机会按检测到的屏幕分辨率直接栅格化）：
 
-| 今日天气看板 | 墨捏牛 · 下班倒计时 | 实时薪资主角视图 |
+| 今日天气看板 | 墨捏牛 · 下班倒计时 + GIF 动图 | 实时薪资主角视图 |
 | :---: | :---: | :---: |
-| <img src="docs/images/1_dashboard.png" width="230" alt="天气看板" /> | <img src="docs/images/8_clock_work_knock.png" width="230" alt="牛马模式倒计时" /> | <img src="docs/images/14_v2_salary_hero.png" width="230" alt="实时薪资主角" /> |
-| **水豚桌宠 · 敲木鱼** | **暗语防社死健康提醒** | **准点下班庆祝战报** |
-| <img src="docs/images/13_clock_capybara.png" width="230" alt="水豚桌宠" /> | <img src="docs/images/16_v2_fullscreen_kegel_stealth.png" width="230" alt="暗语健康提醒" /> | <img src="docs/images/17_v2_offwork_celebrate.png" width="230" alt="下班庆祝界面" /> |
+| <img src="docs/images/1_dashboard.png" width="230" alt="天气看板" /> | <img src="docs/images/8_clock_work_gif.png" width="230" alt="牛马模式倒计时" /> | <img src="docs/images/14_v2_salary_hero.png" width="230" alt="实时薪资主角" /> |
+| **GIF 动图区域 · 上传引导** | **暗语防社死健康提醒** | **准点下班庆祝战报** |
+| <img src="docs/images/9_clock_work_gif_empty.png" width="230" alt="GIF 动图区域" /> | <img src="docs/images/16_v2_fullscreen_kegel_stealth.png" width="230" alt="暗语健康提醒" /> | <img src="docs/images/17_v2_offwork_celebrate.png" width="230" alt="下班庆祝界面" /> |
 
 <details>
-<summary>查看更多界面（城市搜索、小猫桌宠、设置面板）</summary>
+<summary>查看更多界面（城市搜索、GIF 动图设置、牛马设置面板）</summary>
 
-| 城市检索（QWERTY 键盘） | 小猫桌宠模式 | 牛马模式设置面板 |
+| 城市检索（QWERTY 键盘） | GIF 动图设置 | 牛马模式设置面板 |
 | :---: | :---: | :---: |
-| <img src="docs/images/4_edit_search.png" width="230" alt="城市搜索" /> | <img src="docs/images/9_clock_work_idle_cat.png" width="230" alt="小猫桌宠" /> | <img src="docs/images/10_work_settings_schedule.png" width="230" alt="牛马设置" /> |
+| <img src="docs/images/4_edit_search.png" width="230" alt="城市搜索" /> | <img src="docs/images/11_work_settings_gif.png" width="230" alt="GIF 设置" /> | <img src="docs/images/10_work_settings_schedule.png" width="230" alt="牛马设置" /> |
 
 </details>
 
@@ -50,9 +50,10 @@
 - **桌面时钟 & 「牛马模式」**
   - 大字号时间与日期展示，并保留关键天气摘要
   - **Hero 主视图切换**：支持在「下班倒计时 / 进度条」与「今日已赚实时日薪」之间点击切换
-  - **木鱼互动桌宠**：支持「牛马」「小猫」「水豚」3 种手绘矢量桌宠，支持手动点击与定时自动敲击，累计功德/好运/工资/摸鱼等自定义文案与暴击额度
-  - **健康与下班提醒**：支持提肛、起来走走、喝水、下班倒计时、护眼远眺及自定义提醒；支持横幅模式或全屏提醒（含「伪装成阅读界面」的摸鱼防窥模式，以及必点确认选项）
-  - **独立设置面板**：可在设备上通过触控直接配置上下班时间、工作日、月薪、桌宠类型、敲击词条与提醒策略
+  - **自定义 GIF 动图区域**：把 `.gif` 放进 `/mnt/onboard/.adds/alpine/gifs/`，在「牛马设置 → GIF 动图」中刷新并选择，或直接用手机扫码上传；自动处理透明与帧处置，转换为高对比 1-bit 黑白帧，按设备局刷上限重采样播放（Kobo Nia 实测 A2 局刷约 5 fps，其余设备保守 4 fps），每 60 帧自动 GC16 清残影；轻点 GIF 可暂停/继续，无 GIF 时轻点进入 GIF 设置
+  - **手机扫码传输**：运行期间在局域网启动轻量 HTTP 服务（端口 `18080`），「牛马设置 → 手机传输」页显示二维码与地址；手机连接同一 Wi-Fi 扫码即可上传 GIF（自动选中）或输入中文标题/说明添加自定义提醒，无需在墨水屏上使用英文键盘
+  - **健康与下班提醒**：支持提肛、起来走走、喝水、下班倒计时、护眼远眺及自定义提醒；后台自动触发，主界面不再保留点击触发入口；支持横幅叠加显示或全屏提醒（含「伪装成阅读界面」的摸鱼防窥模式，以及必点确认选项）
+  - **独立设置面板**：可在设备上通过触控直接配置上下班时间、工作日、月薪、GIF 动图、手机传输与提醒策略
 - **E-Ink 专属渲染与安全退出**
   - 使用 `tiny-skia` + `ab_glyph` 纯 Rust 软渲染，高对比灰度配色与字体覆盖增强
   - 利用 `fbink` 的区域刷新（`GC16` / `DU`）减少全屏闪烁
@@ -68,9 +69,12 @@
 ├── Cargo.lock                 # 锁定依赖版本
 ├── build.rs                   # 编译期嵌入 assets/pets/ 桌宠矢量资产
 ├── ui_preview.html            # 早期浏览器端 UI 布局与视觉调优预览页
+├── work_ui_preview.html       # 牛马界面重构与 GIF 上传交互预览页
 ├── src/                       # Rust 核心源码
 │   ├── main.rs                # 主事件循环、界面状态机与 CLI 工具入口
-│   ├── pets.rs                # 桌宠矢量路径预编译与 tiny-skia 渲染器
+│   ├── gif_stage.rs           # GIF 解码、设备帧率上限、1-bit 黑白转换与帧重采样
+│   ├── phone_server.rs        # 局域网手机上传/输入服务（二维码页、GIF 上传、中文提醒）
+│   ├── pets.rs                # 旧版桌宠矢量路径（预留/兼容）
 │   ├── weather.rs             # 天气/定位 API 请求、配置持久化与本地城市检索
 │   ├── render.rs              # 天气看板、城市编辑页与时钟界面渲染 + Framebuffer/FBInk 输出
 │   ├── input.rs               # Linux evdev 触控与电源键事件监听（动态休眠）
@@ -104,7 +108,7 @@
      - `NotoSans-Bold.ttf`
      - `/mnt/onboard/.adds/koreader/fonts/droid/DroidSansMono.ttf`
 2. **已连接 Wi-Fi**（天气和 IP 定位需要网络；断网时会自动回退读取本地缓存）。
-3. **屏幕参数**：当前默认配置为 `758×1024`（`STRIDE_PX = 768`），可在 [src/render.rs](src/render.rs) 顶部常量调整。
+3. **屏幕参数**：运行时自动读取 `/dev/fb0` 获取实际分辨率、色深与行宽，并适配触控方向；界面保持 `758×1024` 逻辑布局，按实际分辨率直接栅格化输出，局部刷新矩形自动换算为物理坐标。支持 Kobo Nia（`758×1024` 8bpp）与 Kobo Libra Colour（`1264×1680` 32bpp RGBA）。
 
 ---
 
@@ -189,7 +193,8 @@ python scripts/package_release.py
 
 程序会在 `/mnt/onboard/.adds/alpine/` 下自动读写以下 JSON 文件：
 
-- `weather_config.json`：城市、刷新间隔与牛马模式配置
+- `gifs/`：自定义 GIF 上传目录（设备会在启动时自动创建，可通过 USB / SSH 放入 `.gif` 文件）
+- `weather_config.json`：城市、刷新间隔与牛马模式配置（含当前选中的 GIF 文件名）
 - `loc_cache.json`：定位结果缓存
 - `weather_cache.json`：最近一次天气数据缓存
 - `work_stats.json`：牛马模式每日统计数据（敲击次数、额外收益、健康打卡等）

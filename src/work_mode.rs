@@ -204,6 +204,9 @@ pub struct WorkModeConfig {
     pub pet_kind: PetKind,
     #[serde(default)]
     pub hero_mode: HeroMode,
+    /// User selected GIF file name (or path); stored in `/mnt/onboard/.adds/alpine/gifs/`.
+    #[serde(default)]
+    pub gif_path: String,
 }
 
 impl Default for WorkModeConfig {
@@ -223,6 +226,7 @@ impl Default for WorkModeConfig {
             reminders: default_reminders(),
             pet_kind: PetKind::default(),
             hero_mode: HeroMode::Countdown,
+            gif_path: String::new(),
         }
     }
 }
@@ -248,6 +252,7 @@ impl WorkModeConfig {
         if self.reminders.is_empty() {
             self.reminders = default_reminders();
         }
+        self.gif_path = self.gif_path.trim().to_string();
     }
 
     pub fn salary_per_knock(&self) -> f64 {
@@ -687,12 +692,15 @@ pub struct WorkRuntime {
     pub stats_dirty: bool,
     pub last_stats_save: Instant,
     pub manual_combo: u8,
+    pub gif: Option<crate::gif_stage::GifPlayer>,
+    pub gif_error: Option<String>,
 }
 
 impl WorkRuntime {
     pub fn new(cfg: &WorkModeConfig, today: &str) -> Self {
         let now = Instant::now();
         let rem_m = cfg.reminder_interval_mins.max(1);
+        let (gif, gif_error) = crate::gif_stage::load_for_config(&cfg.gif_path);
         Self {
             stats: WorkStats::load_for_date(today),
             knock_cursor: 0,
@@ -714,7 +722,15 @@ impl WorkRuntime {
             stats_dirty: false,
             last_stats_save: now,
             manual_combo: 0,
+            gif,
+            gif_error,
         }
+    }
+
+    pub fn reload_gif(&mut self, cfg: &WorkModeConfig) {
+        let (gif, gif_error) = crate::gif_stage::load_for_config(&cfg.gif_path);
+        self.gif = gif;
+        self.gif_error = gif_error;
     }
 
     pub fn flush_stats(&mut self) {

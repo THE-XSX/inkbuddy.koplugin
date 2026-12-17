@@ -35,6 +35,12 @@ def build_koboroot_tgz(bin_bytes: bytes) -> Path:
     out_tgz = DIST_DIR / "KoboRoot.tgz"
     sh_bytes = (KOBOROOT_SRC / "inkbuddy.sh").read_bytes().replace(b"\r\n", b"\n")
     nm_bytes = (KOBOROOT_SRC / "nm" / "inkbuddy").read_bytes().replace(b"\r\n", b"\n")
+    mtk_so_bytes = (KOBOROOT_SRC / "mtk-handoff" / "libkobo-wmt-handoff-v2.so").read_bytes()
+    mtk_rebind_bytes = (
+        (KOBOROOT_SRC / "mtk-handoff" / "mtk-bt-rebind.sh")
+        .read_bytes()
+        .replace(b"\r\n", b"\n")
+    )
 
     with tarfile.open(out_tgz, "w:gz") as tf:
         for d in [
@@ -52,6 +58,8 @@ def build_koboroot_tgz(bin_bytes: bytes) -> Path:
         for arcname, data, mode in [
             ("mnt/onboard/.adds/alpine/inkbuddy", bin_bytes, 0o755),
             ("mnt/onboard/.adds/alpine/inkbuddy.sh", sh_bytes, 0o755),
+            ("mnt/onboard/.adds/alpine/libkobo-wmt-handoff-v2.so", mtk_so_bytes, 0o755),
+            ("mnt/onboard/.adds/alpine/mtk-bt-rebind.sh", mtk_rebind_bytes, 0o755),
             ("mnt/onboard/.adds/nm/inkbuddy", nm_bytes, 0o644),
         ]:
             ti = tarfile.TarInfo(arcname)

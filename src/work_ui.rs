@@ -1,20 +1,23 @@
+use crate::gif_stage::{self, GifFileInfo, GIF_DIR, GIF_INNER_MAX_H, GIF_INNER_MAX_W};
+use crate::phone_server;
 use crate::render::{
     draw_battery_icon, draw_bold_cjk, draw_bold_num, draw_centered_bold_cjk,
-    draw_centered_bold_num, draw_clock_icon, draw_droplet_icon, draw_qwerty_keyboard,
-    fill_circle, fill_rect, fill_round_rect, fit_text_size, gray_paint, hit_test_qwerty,
-    measure_text, read_battery_cached, stroke_line, stroke_line_butt, truncate_text, Fonts,
-    QwertyAction, RectF, CONTENT_W, HEIGHT, INK, INK_DISABLED, INK_MUTED, INK_SUB, LINE_LIGHT,
-    MARGIN, PAPER, SURFACE, SURFACE_KEY, WIDTH,
+    draw_centered_bold_num, draw_clock_icon, draw_droplet_icon, fill_circle, fill_rect,
+    fill_rect_fast, fill_round_rect, fit_text_size, gray_paint, measure_text, new_screen_pixmap,
+    read_battery_cached, stroke_line, stroke_line_butt, truncate_text, ui_transform, Fonts, RectF,
+    CONTENT_W, INK, INK_DISABLED, INK_MUTED, INK_SUB, LINE_LIGHT, MARGIN, PAPER, SURFACE,
+    SURFACE_KEY, WIDTH,
 };
 use crate::weather::{wmo_desc, WeatherData};
 use crate::work_mode::{
-    compute_work_progress, format_amount_compact, format_duration_cn, format_hm,
-    format_money_delta, format_thousands_yuan, get_reminder_display_copy, FullscreenMode,
-    HeroMode, KnockItem, PetKind, ReminderItem, ReminderKind, ReminderStyle, WorkModeConfig,
-    WorkPhase, WorkProgress, WorkRuntime,
+    compute_work_progress, format_duration_cn, format_hm, format_thousands_yuan,
+    get_reminder_display_copy, FullscreenMode, HeroMode, ReminderItem, ReminderKind, ReminderStyle,
+    WorkModeConfig, WorkPhase, WorkProgress, WorkRuntime,
 };
+use ab_glyph::{Font, PxScale, ScaleFont};
 use chrono::{DateTime, Datelike, FixedOffset, Timelike};
-use tiny_skia::{Color, FillRule, LineCap, LineJoin, PathBuilder, Pixmap, Stroke, Transform};
+use qrcode::{Color as QrColor, QrCode};
+use tiny_skia::{Color, FillRule, LineCap, LineJoin, PathBuilder, Pixmap, Stroke};
 
 pub struct ClockWorkView<'a> {
     pub cfg: &'a WorkModeConfig,
@@ -26,15 +29,14 @@ pub struct ClockWorkView<'a> {
 pub enum ClockHit {
     BackWeather,
     ToggleHeroMode,
-    CycleReminder,
-    ManualKnock,
+    GifTap,
     ToggleWorkMode,
     OpenSettings,
 }
 
 fn clock_footer_rect(idx: usize) -> RectF {
-    let y = 950.0f32;
-    let h = 52.0f32;
+    let y = 936.0f32;
+    let h = 56.0f32;
     match idx {
         0 => RectF::new(MARGIN, y, 210.0, h),
         1 => RectF::new(MARGIN + 224.0, y, 266.0, h),
@@ -47,15 +49,90 @@ fn work_topbar_rect() -> RectF {
 }
 
 fn work_hero_rect() -> RectF {
-    RectF::new(0.0, 58.0, WIDTH as f32, 412.0)
+    RectF::new(0.0, 58.0, WIDTH as f32, 334.0)
 }
 
-fn clock_reminder_rect() -> RectF {
-    RectF::new(MARGIN, 476.0, CONTENT_W, 58.0)
+fn clock_gif_stage_rect() -> RectF {
+    RectF::new(MARGIN, 408.0, CONTENT_W, 506.0)
 }
 
-fn clock_pet_stage_rect() -> RectF {
-    RectF::new(MARGIN, 546.0, CONTENT_W, 392.0)
+fn centered_text_top(fonts: &Fonts, size: f32, center_y: f32) -> f32 {
+    let scaled = fonts.cjk_bold.as_scaled(PxScale::from(size));
+    center_y - (scaled.ascent() - scaled.descent()) * 0.5
+}
+
+fn centered_num_top(fonts: &Fonts, size: f32, center_y: f32) -> f32 {
+    let scaled = fonts.bold.as_scaled(PxScale::from(size));
+    center_y - (scaled.ascent() - scaled.descent()) * 0.5
+}
+
+fn draw_switch(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, on: bool) {
+    let r = h * 0.5;
+    fill_round_rect(pm, x, y, w, h, r, Some(if on { INK } else { LINE_LIGHT }), None);
+    let kr = (r - 4.0).max(4.0);
+    let kx = if on { x + w - r } else { x + r };
+    fill_circle(pm, kx, y + r, kr, Some(PAPER), None);
+}
+
+fn draw_choice_chip(
+    pm: &mut Pixmap,
+    fonts: &Fonts,
+    r: RectF,
+    label: &str,
+    active: bool,
+    font_sz: f32,
+) {
+    if active {
+        fill_round_rect(pm, r.x, r.y, r.w, r.h, 10.0, Some(INK), None);
+    } else {
+        fill_round_rect(
+            pm,
+            r.x,
+            r.y,
+            r.w,
+            r.h,
+            10.0,
+            Some(PAPER),
+            Some((LINE_LIGHT, 1.0)),
+        );
+    }
+    draw_centered_bold_cjk(
+        pm,
+        fonts,
+        font_sz,
+        r.x,
+        r.y,
+        r.w,
+        r.h,
+        label,
+        if active { PAPER } else { INK },
+    );
+}
+
+fn draw_progress_rail(
+    pm: &mut Pixmap,
+    fonts: &Fonts,
+    x: f32,
+    label_y: f32,
+    rail_y: f32,
+    w: f32,
+    progress: f32,
+    label_sz: f32,
+) {
+    let pct = (progress * 100.0).round().clamp(0.0, 100.0) as i32;
+    let left_txt = format!("已搬砖 {}%", pct);
+    let right_txt = format!("剩余 {}%", 100 - pct);
+    draw_bold_cjk(pm, fonts, label_sz, x, label_y, &left_txt, INK);
+    let rw = measure_text(&fonts.cjk_bold, &fonts.bold, label_sz, &right_txt);
+    draw_bold_cjk(pm, fonts, label_sz, x + w - rw, label_y, &right_txt, INK_MUTED);
+
+    let bar_h = 8.0f32;
+    let r = bar_h * 0.5;
+    fill_round_rect(pm, x, rail_y, w, bar_h, r, Some(SURFACE_KEY), None);
+    let fill_w = (w * progress).clamp(0.0, w);
+    if fill_w >= 4.0 {
+        fill_round_rect(pm, x, rail_y, fill_w, bar_h, r.min(fill_w * 0.5), Some(INK), None);
+    }
 }
 
 pub fn hit_test_clock(sx: u32, sy: u32, work_enabled: bool) -> ClockHit {
@@ -79,11 +156,8 @@ pub fn hit_test_clock(sx: u32, sy: u32, work_enabled: bool) -> ClockHit {
         if work_hero_rect().contains(x, y) {
             return ClockHit::ToggleHeroMode;
         }
-        if clock_reminder_rect().contains(x, y) {
-            return ClockHit::CycleReminder;
-        }
-        if clock_pet_stage_rect().contains(x, y) {
-            return ClockHit::ManualKnock;
+        if clock_gif_stage_rect().contains(x, y) {
+            return ClockHit::GifTap;
         }
     }
 
@@ -94,7 +168,7 @@ pub(crate) fn draw_clock_footer_bar(pm: &mut Pixmap, fonts: &Fonts, work_enabled
     let items = [
         ("返回天气", false),
         (
-            if work_enabled { "牛马模式: 开" } else { "开启牛马模式" },
+            if work_enabled { "牛马模式 · 开" } else { "开启牛马模式" },
             work_enabled,
         ),
         ("牛马设置", false),
@@ -104,35 +178,25 @@ pub(crate) fn draw_clock_footer_bar(pm: &mut Pixmap, fonts: &Fonts, work_enabled
         let bg = if active { INK } else { SURFACE };
         let fg = if active { PAPER } else { INK };
         let border = if active { None } else { Some((LINE_LIGHT, 1.2)) };
-        fill_round_rect(pm, r.x, r.y, r.w, r.h, 12.0, Some(bg), border);
-        draw_centered_bold_cjk(pm, fonts, 22.0, r.x, r.y, r.w, r.h, label, fg);
+        fill_round_rect(pm, r.x, r.y, r.w, r.h, 10.0, Some(bg), border);
+        draw_centered_bold_cjk(pm, fonts, 23.0, r.x, r.y, r.w, r.h, label, fg);
     }
 }
 
 pub const RECT_FS_KEGEL_DOTS: (u32, u32, u32, u32) = (612, 110, 538, 120);
 
-pub fn redraw_pet_stage_inplace(
+pub fn redraw_gif_stage_inplace(
     pm: &mut Pixmap,
     fonts: &Fonts,
     cfg: &WorkModeConfig,
     rt: &WorkRuntime,
 ) {
-    let r = clock_pet_stage_rect();
-    fill_rect(pm, r.x - 2.0, r.y - 2.0, r.w + 4.0, r.h + 4.0, PAPER);
-    draw_pet_stage_2_0(pm, fonts, cfg, rt);
-}
-
-pub fn redraw_reminder_strip_inplace(
-    pm: &mut Pixmap,
-    fonts: &Fonts,
-    cfg: &WorkModeConfig,
-    rt: &WorkRuntime,
-    now: DateTime<FixedOffset>,
-) {
-    let r = clock_reminder_rect();
-    fill_rect(pm, r.x - 2.0, r.y - 2.0, r.w + 4.0, r.h + 4.0, PAPER);
-    let prog = compute_work_progress(cfg, now, rt.stats.extra_salary_earned);
-    draw_reminder_strip_2_0(pm, fonts, cfg, rt, &prog);
+    let r = clock_gif_stage_rect();
+    if rt.gif.is_none() {
+        fill_rect(pm, r.x - 2.0, r.y - 2.0, r.w + 4.0, r.h + 4.0, PAPER);
+    }
+    let prog = compute_work_progress(cfg, crate::weather::now_cn(), rt.stats.extra_salary_earned);
+    draw_gif_stage(pm, fonts, cfg, rt, &prog);
 }
 
 pub fn redraw_hero_inplace(
@@ -167,7 +231,7 @@ pub fn render_work_clock_2_0(
     show_toast: bool,
     view: &ClockWorkView<'_>,
 ) -> Pixmap {
-    let mut pm = Pixmap::new(WIDTH, HEIGHT).unwrap();
+    let mut pm = new_screen_pixmap();
     pm.fill(Color::WHITE);
 
     let cfg = view.cfg;
@@ -178,27 +242,24 @@ pub fn render_work_clock_2_0(
     // 1. Top Compact Bar (y = 0..58)
     draw_work_topbar(&mut pm, fonts, city, data, now);
 
-    // 2. Hero Zone (y = 58..470)
+    // 2. Hero Zone (y = 58..392)
     draw_work_hero(&mut pm, fonts, cfg, rt, &prog);
 
-    // 3. Reminder Strip (y = 476..534)
-    draw_reminder_strip_2_0(&mut pm, fonts, cfg, rt, &prog);
+    // 3. GIF Stage (y = 408..914)
+    draw_gif_stage(&mut pm, fonts, cfg, rt, &prog);
 
-    // 4. Big Pet & Wooden Fish Stage (y = 546..938)
-    draw_pet_stage_2_0(&mut pm, fonts, cfg, rt);
-
-    // 5. Footer 3-Button Bar (y = 950..1002)
+    // 4. Footer 3-Button Bar (y = 936..992)
     draw_clock_footer_bar(&mut pm, fonts, true);
 
-    // 6. Optional 3s Toast Capsule (y = 892..938)
+    // 6. Optional 3s Toast Capsule (floating over GIF stage)
     if show_toast {
-        let toast_txt = "轻触顶部栏返回天气 · 点主区切工资 · 点木鱼敲击";
-        let toast_fsz = 19.0f32;
+        let toast_txt = "点主区切换主角 · 点 GIF 暂停/选择";
+        let toast_fsz = 18.0f32;
         let tw = measure_text(&fonts.cjk_bold, &fonts.bold, toast_fsz, toast_txt);
-        let toast_w = (tw + 48.0).min(CONTENT_W);
-        let toast_h = 46.0f32;
+        let toast_w = (tw + 44.0).min(CONTENT_W - 8.0);
+        let toast_h = 44.0f32;
         let toast_x = (WIDTH as f32 - toast_w) * 0.5;
-        let toast_y = 892.0f32;
+        let toast_y = 854.0f32;
         fill_round_rect(
             &mut pm,
             toast_x - 3.0,
@@ -206,7 +267,7 @@ pub fn render_work_clock_2_0(
             toast_w + 6.0,
             toast_h + 6.0,
             (toast_h + 6.0) * 0.5,
-            Some(PAPER),
+            Some(SURFACE),
             None,
         );
         fill_round_rect(
@@ -252,7 +313,7 @@ fn draw_work_topbar(
         .copied()
         .unwrap_or("周一");
     let date_str = format!("·  {}月{}日 {}", now.month(), now.day(), wk);
-    draw_bold_cjk(pm, fonts, 21.0, MARGIN + tw + 10.0, 18.0, &date_str, INK_SUB);
+    draw_bold_cjk(pm, fonts, 19.0, MARGIN + tw + 10.0, 20.0, &date_str, INK_MUTED);
 
     let bat = read_battery_cached();
     let bat_x = WIDTH as f32 - MARGIN - 34.0;
@@ -261,8 +322,8 @@ fn draw_work_topbar(
     let mut right_edge = bat_x - 8.0;
     if let Some(pct) = bat.percent {
         let pct_str = format!("{}%", pct);
-        let pw = measure_text(&fonts.bold, &fonts.cjk_bold, 20.0, &pct_str);
-        draw_bold_num(pm, fonts, 20.0, right_edge - pw, 18.0, &pct_str, INK);
+        let pw = measure_text(&fonts.bold, &fonts.cjk_bold, 19.0, &pct_str);
+        draw_bold_num(pm, fonts, 19.0, right_edge - pw, 20.0, &pct_str, INK);
         right_edge -= pw + 14.0;
     }
 
@@ -277,59 +338,23 @@ fn draw_work_topbar(
         city.to_string()
     };
     let max_ww = (right_edge - (MARGIN + tw + 165.0)).max(120.0);
-    let w_fit = truncate_text(&fonts.cjk_bold, &fonts.bold, 20.0, &weather_str, max_ww);
-    let ww = measure_text(&fonts.cjk_bold, &fonts.bold, 20.0, &w_fit);
-    draw_bold_cjk(pm, fonts, 20.0, right_edge - ww, 18.0, &w_fit, INK_SUB);
-
-    stroke_line_butt(pm, 0.0, 58.0, WIDTH as f32, 58.0, LINE_LIGHT, 1.5);
+    let w_fit = truncate_text(&fonts.cjk_bold, &fonts.bold, 19.0, &weather_str, max_ww);
+    let ww = measure_text(&fonts.cjk_bold, &fonts.bold, 19.0, &w_fit);
+    draw_bold_cjk(pm, fonts, 19.0, right_edge - ww, 20.0, &w_fit, INK_SUB);
 }
 
-fn draw_eink_progress_bar(
-    pm: &mut Pixmap,
-    fonts: &Fonts,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    _r: f32,
-    progress: f32,
-    fsz: f32,
-) {
-    let pct = (progress * 100.0).round().clamp(0.0, 100.0) as i32;
-    let left_txt = format!("已搬砖 {}%", pct);
-    let right_txt = format!("剩余 {}%", 100 - pct);
-
-    // 1. Top label row (black text on white, never collides with fill bar)
-    let label_y = y - 4.0;
-    draw_bold_cjk(pm, fonts, fsz, x + 2.0, label_y, &left_txt, INK);
-    let rw = measure_text(&fonts.cjk_bold, &fonts.bold, fsz, &right_txt);
-    draw_bold_cjk(pm, fonts, fsz, x + w - 2.0 - rw, label_y, &right_txt, INK_MUTED);
-
-    // 2. Slim bottom track + quartile tick marks
-    let bar_h = (h * 0.42).clamp(11.0, 16.0);
-    let bar_y = y + h - bar_h;
-    let bar_r = bar_h * 0.5;
-    fill_round_rect(pm, x, bar_y, w, bar_h, bar_r, Some(SURFACE), None);
-
-    let fill_w = (w * progress).clamp(0.0, w);
-    if fill_w >= 4.0 {
-        fill_round_rect(pm, x, bar_y, fill_w, bar_h, bar_r.min(fill_w * 0.5), Some(INK), None);
-    }
-
-    for q in [0.25f32, 0.50, 0.75] {
-        let tx = x + w * q;
-        let tick_col = if tx < x + fill_w - 1.5 { PAPER } else { LINE_LIGHT };
-        stroke_line_butt(pm, tx, bar_y + 2.5, tx, bar_y + bar_h - 2.5, tick_col, 1.4);
-    }
-
-    fill_round_rect(pm, x, bar_y, w, bar_h, bar_r, None, Some((INK, 1.8)));
+fn draw_hero_kicker(pm: &mut Pixmap, fonts: &Fonts, text: &str) {
+    let ksz = 21.0f32;
+    let kw = measure_text(&fonts.cjk_bold, &fonts.bold, ksz, text);
+    let kx = (WIDTH as f32 - kw) * 0.5;
+    draw_bold_cjk(pm, fonts, ksz, kx, 114.0, text, INK_MUTED);
 }
 
 fn draw_work_hero(
     pm: &mut Pixmap,
     fonts: &Fonts,
     cfg: &WorkModeConfig,
-    rt: &WorkRuntime,
+    _rt: &WorkRuntime,
     prog: &WorkProgress,
 ) {
     let span_str = format!("{}–{}", format_hm(cfg.start_minutes), format_hm(cfg.end_minutes));
@@ -337,116 +362,123 @@ fn draw_work_hero(
 
     match cfg.hero_mode {
         HeroMode::Countdown => {
-            // Head row (y = 74)
             let light_badge = prog.phase == WorkPhase::RestDay;
-            let bw = measure_text(&fonts.cjk_bold, &fonts.bold, 19.0, &prog.badge) + 28.0;
-            fill_round_rect(
-                pm,
-                MARGIN,
-                74.0,
-                bw,
-                34.0,
-                17.0,
-                Some(if light_badge { SURFACE } else { INK }),
-                if light_badge { Some((INK, 1.5)) } else { None },
-            );
-            draw_centered_bold_cjk(
-                pm,
-                fonts,
-                19.0,
-                MARGIN,
-                74.0,
-                bw,
-                34.0,
-                &prog.badge,
-                if light_badge { INK } else { PAPER },
-            );
+            if light_badge {
+                fill_circle(pm, MARGIN + 5.0, 89.0, 4.5, None, Some((INK, 2.0)));
+            } else {
+                fill_circle(pm, MARGIN + 5.0, 89.0, 4.5, Some(INK), None);
+            }
+            draw_bold_cjk(pm, fonts, 21.0, MARGIN + 19.0, 75.0, &prog.badge, INK);
 
-            let meta = format!("{} · 点击切换主角 ⇄", span_str);
+            let meta = format!("{} · 点按切换 ⇄", span_str);
             let mw = measure_text(&fonts.cjk_bold, &fonts.bold, 18.0, &meta);
-            draw_bold_cjk(pm, fonts, 18.0, rx - mw, 80.0, &meta, INK_MUTED);
+            draw_bold_cjk(pm, fonts, 18.0, rx - mw, 78.0, &meta, INK_MUTED);
 
-            // Center Kicker + Giant Time/Rest
-            let kw = measure_text(&fonts.cjk_bold, &fonts.bold, 23.0, &prog.kicker);
-            draw_bold_cjk(pm, fonts, 23.0, (WIDTH as f32 - kw) * 0.5, 118.0, &prog.kicker, INK_SUB);
+            draw_hero_kicker(pm, fonts, &prog.kicker);
 
             if prog.is_time_hero {
-                let sz = fit_text_size(&fonts.bold, &fonts.cjk_bold, 138.0, 96.0, &prog.hero_main, CONTENT_W - 20.0);
+                let sz = fit_text_size(
+                    &fonts.bold,
+                    &fonts.cjk_bold,
+                    148.0,
+                    100.0,
+                    &prog.hero_main,
+                    CONTENT_W - 16.0,
+                );
                 let gw = measure_text(&fonts.bold, &fonts.cjk_bold, sz, &prog.hero_main);
-                draw_bold_num(pm, fonts, sz, (WIDTH as f32 - gw) * 0.5, 148.0, &prog.hero_main, INK);
+                draw_bold_num(pm, fonts, sz, (WIDTH as f32 - gw) * 0.5, 138.0, &prog.hero_main, INK);
             } else {
-                let gw = measure_text(&fonts.cjk_bold, &fonts.bold, 76.0, &prog.hero_main);
-                draw_bold_cjk(pm, fonts, 76.0, (WIDTH as f32 - gw) * 0.5, 176.0, &prog.hero_main, INK);
+                let gw = measure_text(&fonts.cjk_bold, &fonts.bold, 74.0, &prog.hero_main);
+                draw_bold_cjk(pm, fonts, 74.0, (WIDTH as f32 - gw) * 0.5, 170.0, &prog.hero_main, INK);
             }
 
-            // E-Ink Progress Bar (y = 314, h = 36)
-            draw_eink_progress_bar(pm, fonts, MARGIN, 314.0, CONTENT_W, 36.0, 10.0, prog.progress, 18.0);
+            draw_progress_rail(pm, fonts, MARGIN, 294.0, 322.0, CONTENT_W, prog.progress, 16.0);
 
-            // Salary Card (y = 366, h = 92)
-            fill_round_rect(pm, MARGIN, 366.0, CONTENT_W, 92.0, 14.0, Some(SURFACE), Some((INK, 2.0)));
+            // Minimal salary line (no card)
+            let cy = 360.0f32;
+            let label = "今日已赚";
+            draw_bold_cjk(
+                pm,
+                fonts,
+                16.0,
+                MARGIN,
+                centered_text_top(fonts, 16.0, cy),
+                label,
+                INK_MUTED,
+            );
+            let lw = measure_text(&fonts.cjk_bold, &fonts.bold, 16.0, label);
             if cfg.monthly_salary > 0.0 {
-                let lbl = if prog.phase == WorkPhase::RestDay {
-                    "预估日薪"
-                } else {
-                    "今日已赚"
-                };
                 let val = if prog.phase == WorkPhase::RestDay {
                     prog.daily_salary
                 } else {
                     prog.earned_today
                 };
                 let val_str = format!("¥{:.2}", val);
-                let vw = measure_text(&fonts.bold, &fonts.cjk_bold, 44.0, &val_str);
-                draw_bold_num(pm, fonts, 44.0, rx - 22.0 - vw, 386.0, &val_str, INK);
-
-                draw_bold_cjk(pm, fonts, 23.0, MARGIN + 22.0, 382.0, lbl, INK);
-                let sub = format!(
-                    "日薪 ¥{:.2} · 每{}秒 +¥{}",
-                    prog.daily_salary,
-                    cfg.knock_interval_secs,
-                    format_money_delta(prog.salary_per_knock)
+                draw_bold_num(
+                    pm,
+                    fonts,
+                    28.0,
+                    MARGIN + lw + 10.0,
+                    centered_num_top(fonts, 28.0, cy),
+                    &val_str,
+                    INK,
                 );
-                let sub_fit = truncate_text(&fonts.cjk_bold, &fonts.bold, 17.0, &sub, CONTENT_W - vw - 68.0);
-                draw_bold_cjk(pm, fonts, 17.0, MARGIN + 22.0, 418.0, &sub_fit, INK_MUTED);
-            } else {
-                let val_str = format!("{} 次", rt.stats.total_knocks);
-                let vw = measure_text(&fonts.bold, &fonts.cjk_bold, 42.0, &val_str);
-                draw_bold_num(pm, fonts, 42.0, rx - 22.0 - vw, 386.0, &val_str, INK);
-                draw_bold_cjk(pm, fonts, 23.0, MARGIN + 22.0, 382.0, "今日敲木鱼", INK);
+                let daily = format!("日薪 ¥{:.2}", prog.daily_salary);
+                let dw = measure_text(&fonts.cjk_bold, &fonts.bold, 14.0, &daily);
                 draw_bold_cjk(
                     pm,
                     fonts,
-                    17.0,
-                    MARGIN + 22.0,
-                    418.0,
-                    "前往「牛马设置」填写月薪解锁实时进账",
+                    14.0,
+                    rx - dw,
+                    centered_text_top(fonts, 14.0, cy),
+                    &daily,
+                    INK_MUTED,
+                );
+            } else {
+                draw_bold_cjk(
+                    pm,
+                    fonts,
+                    20.0,
+                    MARGIN + lw + 10.0,
+                    centered_text_top(fonts, 20.0, cy),
+                    "未设置月薪",
+                    INK_SUB,
+                );
+                let hint = "前往设置填写";
+                let hw = measure_text(&fonts.cjk_bold, &fonts.bold, 14.0, hint);
+                draw_bold_cjk(
+                    pm,
+                    fonts,
+                    14.0,
+                    rx - hw,
+                    centered_text_top(fonts, 14.0, cy),
+                    hint,
                     INK_MUTED,
                 );
             }
         }
         HeroMode::Salary => {
-            // Head row (y = 74)
             let badge = "实时薪资主角";
-            let bw = measure_text(&fonts.cjk_bold, &fonts.bold, 19.0, badge) + 28.0;
-            fill_round_rect(pm, MARGIN, 74.0, bw, 34.0, 17.0, Some(INK), None);
-            draw_centered_bold_cjk(pm, fonts, 19.0, MARGIN, 74.0, bw, 34.0, badge, PAPER);
+            fill_circle(pm, MARGIN + 5.0, 89.0, 4.5, Some(INK), None);
+            draw_bold_cjk(pm, fonts, 21.0, MARGIN + 19.0, 75.0, badge, INK);
 
             let meta = if cfg.monthly_salary > 0.0 {
-                format!("月薪 ¥{} · 点击切换主角 ⇄", format_thousands_yuan(cfg.monthly_salary))
+                format!(
+                    "月薪 ¥{} · 点按切换 ⇄",
+                    format_thousands_yuan(cfg.monthly_salary)
+                )
             } else {
-                "月薪未设置 · 点击切换主角 ⇄".to_string()
+                "月薪未设置 · 点按切换 ⇄".to_string()
             };
             let mw = measure_text(&fonts.cjk_bold, &fonts.bold, 18.0, &meta);
-            draw_bold_cjk(pm, fonts, 18.0, rx - mw, 80.0, &meta, INK_MUTED);
+            draw_bold_cjk(pm, fonts, 18.0, rx - mw, 78.0, &meta, INK_MUTED);
 
-            // Center Salary Giant
             let kicker = if prog.phase == WorkPhase::RestDay {
                 "预估日薪金额"
             } else {
                 "今日已赚入账"
             };
-            let kw = measure_text(&fonts.cjk_bold, &fonts.bold, 23.0, kicker);
-            draw_bold_cjk(pm, fonts, 23.0, (WIDTH as f32 - kw) * 0.5, 124.0, kicker, INK_SUB);
+            draw_hero_kicker(pm, fonts, kicker);
 
             let (main_money, rate_sub) = if cfg.monthly_salary > 0.0 {
                 let val = if prog.phase == WorkPhase::RestDay {
@@ -463,24 +495,26 @@ fn draw_work_hero(
                 )
             } else {
                 (
-                    format!("{} 次", rt.stats.total_knocks),
+                    "未设置".to_string(),
                     "月薪未设定 · 请前往「牛马设置 → 上班与薪资」填写".to_string(),
                 )
             };
-            let sz = fit_text_size(&fonts.bold, &fonts.cjk_bold, 112.0, 68.0, &main_money, CONTENT_W - 24.0);
+            let sz = fit_text_size(
+                &fonts.bold,
+                &fonts.cjk_bold,
+                124.0,
+                72.0,
+                &main_money,
+                CONTENT_W - 24.0,
+            );
             let gw = measure_text(&fonts.bold, &fonts.cjk_bold, sz, &main_money);
-            draw_bold_num(pm, fonts, sz, (WIDTH as f32 - gw) * 0.5, 162.0, &main_money, INK);
+            draw_bold_num(pm, fonts, sz, (WIDTH as f32 - gw) * 0.5, 134.0, &main_money, INK);
 
-            let sw = measure_text(&fonts.cjk_bold, &fonts.bold, 20.0, &rate_sub);
-            draw_bold_cjk(pm, fonts, 20.0, (WIDTH as f32 - sw) * 0.5, 304.0, &rate_sub, INK_MUTED);
+            let sub_fit = truncate_text(&fonts.cjk_bold, &fonts.bold, 18.0, &rate_sub, CONTENT_W - 20.0);
+            let sw = measure_text(&fonts.cjk_bold, &fonts.bold, 18.0, &sub_fit);
+            draw_bold_cjk(pm, fonts, 18.0, (WIDTH as f32 - sw) * 0.5, 276.0, &sub_fit, INK_MUTED);
 
-            // Compact Bottom Countdown Box (y = 356, h = 100)
-            fill_round_rect(pm, MARGIN, 356.0, CONTENT_W, 100.0, 14.0, Some(SURFACE), Some((INK, 2.0)));
-            let span_w = measure_text(&fonts.bold, &fonts.cjk_bold, 18.0, &span_str);
-            draw_bold_num(pm, fonts, 18.0, rx - 18.0 - span_w, 370.0, &span_str, INK_MUTED);
-            let st_fit = truncate_text(&fonts.cjk_bold, &fonts.bold, 20.0, &prog.status_title, CONTENT_W - span_w - 54.0);
-            draw_bold_cjk(pm, fonts, 20.0, MARGIN + 18.0, 368.0, &st_fit, INK);
-            draw_eink_progress_bar(pm, fonts, MARGIN + 18.0, 410.0, CONTENT_W - 36.0, 30.0, 8.0, prog.progress, 15.0);
+            draw_progress_rail(pm, fonts, MARGIN, 304.0, 332.0, CONTENT_W, prog.progress, 16.0);
         }
     }
 }
@@ -495,253 +529,138 @@ fn draw_lightning_icon(pm: &mut Pixmap, cx: f32, cy: f32, s: f32, color: u8) {
     pb.line_to(cx - 0.02 * s, cy - 0.06 * s);
     pb.close();
     if let Some(p) = pb.finish() {
-        pm.fill_path(&p, &gray_paint(color), FillRule::Winding, Transform::identity(), None);
+        pm.fill_path(&p, &gray_paint(color), FillRule::Winding, ui_transform(), None);
     }
 }
 
-fn draw_reminder_strip_2_0(
+fn draw_banner_overlay(
     pm: &mut Pixmap,
     fonts: &Fonts,
     cfg: &WorkModeConfig,
     rt: &WorkRuntime,
     prog: &WorkProgress,
 ) {
-    let r = clock_reminder_rect();
-    if cfg.reminder_style == ReminderStyle::Banner {
-        if let Some(ref item) = rt.banner_reminder {
-            let copy = get_reminder_display_copy(item, prog, cfg.stealth_mode);
-            fill_round_rect(pm, r.x, r.y, r.w, r.h, 13.0, Some(INK), None);
-            draw_reminder_icon(pm, item.kind, r.x + 28.0, r.y + r.h * 0.5, 26.0, PAPER);
-            let hint = "换一条 ›";
-            let hw = measure_text(&fonts.cjk_bold, &fonts.bold, 17.0, hint);
-            let full_msg = format!("{} · {}", copy.title, copy.sub);
-            let fit = truncate_text(&fonts.cjk_bold, &fonts.bold, 20.0, &full_msg, r.w - 64.0 - hw - 28.0);
-            draw_bold_cjk(pm, fonts, 20.0, r.x + 50.0, r.y + 17.0, &fit, PAPER);
-            draw_bold_cjk(pm, fonts, 17.0, r.x + r.w - hw - 18.0, r.y + 19.0, hint, SURFACE_KEY);
-            return;
-        }
+    if cfg.reminder_style != ReminderStyle::Banner {
+        return;
     }
-
-    fill_round_rect(pm, r.x, r.y, r.w, r.h, 13.0, Some(SURFACE), Some((LINE_LIGHT, 1.5)));
-    fill_circle(pm, r.x + 24.0, r.y + r.h * 0.5, 5.0, Some(INK), None);
-
-    let now_inst = std::time::Instant::now();
-    let mins_left = if rt.next_reminder_at > now_inst {
-        ((rt.next_reminder_at - now_inst).as_secs() + 59) / 60
-    } else {
-        cfg.reminder_interval_mins
-    }
-    .max(1);
-
-    let enabled_names: Vec<&str> = cfg
-        .reminders
-        .iter()
-        .filter(|it| it.enabled)
-        .take(3)
-        .map(|it| it.label.as_str())
-        .collect();
-    let names_joined = if enabled_names.is_empty() {
-        "提肛/喝水".to_string()
-    } else {
-        enabled_names.join("/")
+    let Some(ref item) = rt.banner_reminder else {
+        return;
     };
-
-    let (btn_lbl, has_bolt) = if cfg.reminder_style == ReminderStyle::Fullscreen {
-        ("立即全屏提醒", true)
-    } else {
-        ("点此看一条", false)
-    };
-    let bw = measure_text(&fonts.cjk_bold, &fonts.bold, 18.0, btn_lbl)
-        + if has_bolt { 50.0 } else { 32.0 };
-    let bx = r.x + r.w - 10.0 - bw;
-    let by = r.y + 9.0;
-    fill_round_rect(pm, bx, by, bw, 40.0, 10.0, Some(INK), None);
-    if has_bolt {
-        draw_lightning_icon(pm, bx + 20.0, by + 20.0, 18.0, PAPER);
-        draw_bold_cjk(pm, fonts, 18.0, bx + 33.0, by + 9.0, btn_lbl, PAPER);
-    } else {
-        draw_centered_bold_cjk(pm, fonts, 18.0, bx, by, bw, 40.0, btn_lbl, PAPER);
-    }
-
-    let left_txt = format!("健康提醒 · 约{}分钟后 ({})", mins_left, names_joined);
-    let max_lw = (bx - 14.0) - (r.x + 38.0);
-    let fit = truncate_text(&fonts.cjk_bold, &fonts.bold, 19.0, &left_txt, max_lw);
-    draw_bold_cjk(pm, fonts, 19.0, r.x + 38.0, r.y + 18.0, &fit, INK_SUB);
-}
-
-fn draw_pet_stage_2_0(pm: &mut Pixmap, fonts: &Fonts, cfg: &WorkModeConfig, rt: &WorkRuntime) {
-    let r = clock_pet_stage_rect();
-    fill_round_rect(pm, r.x, r.y, r.w, r.h, 16.0, Some(PAPER), Some((LINE_LIGHT, 1.5)));
-
-    // Top row (y = 560): Pet tag + interval on left, Floating bubble on right
-    let tag_txt = format!("桌面宠物: {}", cfg.pet_kind.label());
-    let tw = measure_text(&fonts.cjk_bold, &fonts.bold, 18.0, &tag_txt) + 24.0;
-    fill_round_rect(pm, r.x + 20.0, r.y + 14.0, tw, 32.0, 7.0, Some(SURFACE), Some((LINE_LIGHT, 1.2)));
-    draw_centered_bold_cjk(pm, fonts, 18.0, r.x + 20.0, r.y + 14.0, tw, 32.0, &tag_txt, INK);
-
-    let int_txt = format!("每{}秒自动", cfg.knock_interval_secs);
-    draw_bold_cjk(pm, fonts, 17.0, r.x + 20.0 + tw + 12.0, r.y + 20.0, &int_txt, INK_MUTED);
-
-    let fish_cx = r.x + 480.0;
-    let fish_cy = r.y + 224.0;
-    if rt.knock_active && !rt.last_bubble.is_empty() {
-        let btxt = truncate_text(&fonts.cjk_bold, &fonts.bold, 22.0, &rt.last_bubble, 250.0);
-        let btw = measure_text(&fonts.cjk_bold, &fonts.bold, 22.0, &btxt);
-        let bw = (btw + 44.0).max(132.0);
-        let bh = 44.0f32;
-        let bx = (fish_cx - bw * 0.5).clamp(r.x + 340.0, r.x + r.w - bw - 22.0);
-        let by = r.y + 14.0;
-        fill_round_rect(pm, bx, by, bw, bh, 22.0, Some(INK), None);
-        draw_centered_bold_cjk(pm, fonts, 22.0, bx, by, bw, bh, &btxt, PAPER);
-        fill_circle(pm, bx + bw * 0.5, by + bh + 10.0, 4.5, Some(INK), None);
-    } else {
-        let hint = if rt.last_bubble.is_empty() {
-            "轻触敲木鱼...".to_string()
-        } else {
-            format!("刚刚: {}", rt.last_bubble)
-        };
-        let fit = truncate_text(&fonts.cjk_bold, &fonts.bold, 18.0, &hint, 240.0);
-        let hw = measure_text(&fonts.cjk_bold, &fonts.bold, 18.0, &fit);
-        let bw = (hw + 32.0).max(132.0);
-        let bh = 36.0f32;
-        let bx = (fish_cx - bw * 0.5).clamp(r.x + 340.0, r.x + r.w - bw - 22.0);
-        let by = r.y + 16.0;
-        fill_round_rect(pm, bx, by, bw, bh, 18.0, Some(SURFACE), Some((LINE_LIGHT, 1.2)));
-        draw_centered_bold_cjk(pm, fonts, 18.0, bx, by, bw, bh, &fit, INK_SUB);
-    }
-
-    // Center Big Pet + Wooden Fish + Mallet
-    fill_round_rect(pm, r.x + 90.0, r.y + 278.0, 534.0, 18.0, 9.0, Some(SURFACE), None);
-    let pet_cx = r.x + 210.0;
-    let pet_cy = r.y + 206.0;
-    let (hand_x, hand_y) = crate::pets::render_pet(pm, cfg.pet_kind.id(), pet_cx, pet_cy, rt.knock_active);
-    draw_wooden_fish_big(pm, fish_cx, fish_cy, rt.knock_active);
-    draw_mallet_big(
+    let copy = get_reminder_display_copy(item, prog, cfg.stealth_mode);
+    let r = clock_gif_stage_rect();
+    let bw = r.w - 24.0;
+    let bh = 56.0f32;
+    let x = r.x + 12.0;
+    let y = r.y + r.h - bh - 12.0;
+    fill_round_rect(pm, x, y, bw, bh, 12.0, Some(INK), None);
+    draw_reminder_icon(pm, item.kind, x + 26.0, y + bh * 0.5, 22.0, PAPER);
+    let full = format!("{} · {}", copy.title, copy.sub);
+    let fit = truncate_text(&fonts.cjk_bold, &fonts.bold, 17.0, &full, bw - 60.0);
+    draw_bold_cjk(
         pm,
-        hand_x,
-        hand_y,
-        fish_cx - 10.0,
-        fish_cy - 52.0,
-        rt.knock_active,
+        fonts,
+        17.0,
+        x + 48.0,
+        centered_text_top(fonts, 17.0, y + bh * 0.5),
+        &fit,
+        PAPER,
     );
-
-    // Bottom Ledger Strip (y = r.y + 332 .. r.y + r.h)
-    let leg_y = r.y + 334.0;
-    stroke_line_butt(pm, r.x + 20.0, leg_y, r.x + r.w - 20.0, leg_y, LINE_LIGHT, 1.2);
-
-    let count_txt = format!("点木鱼+1 · 共{}次", rt.stats.total_knocks);
-    let cw = measure_text(&fonts.cjk_bold, &fonts.bold, 17.0, &count_txt);
-    draw_bold_cjk(pm, fonts, 17.0, r.x + r.w - 20.0 - cw, leg_y + 18.0, &count_txt, INK_MUTED);
-
-    let max_pills_right = r.x + r.w - 20.0 - cw - 12.0;
-    let mut px = r.x + 20.0;
-    let mut shown = 0usize;
-    for item in cfg.knock_items.iter().filter(|it| it.enabled && !it.is_salary) {
-        if shown >= 4 {
-            break;
-        }
-        let tot = rt.stats.total_for(&item.label);
-        let pill_txt = format!("{} +{}", item.label, format_amount_compact(tot));
-        let pw = measure_text(&fonts.cjk_bold, &fonts.bold, 18.0, &pill_txt) + 24.0;
-        if px + pw > max_pills_right {
-            break;
-        }
-        fill_round_rect(pm, px, leg_y + 12.0, pw, 34.0, 17.0, Some(SURFACE), None);
-        draw_centered_bold_cjk(pm, fonts, 18.0, px, leg_y + 12.0, pw, 34.0, &pill_txt, INK);
-        px += pw + 10.0;
-        shown += 1;
-    }
-    if shown == 0 {
-        draw_bold_cjk(
-            pm,
-            fonts,
-            17.0,
-            r.x + 20.0,
-            leg_y + 18.0,
-            "可在设置中启用更多木鱼文案",
-            INK_MUTED,
-        );
-    }
 }
 
-fn draw_wooden_fish_big(pm: &mut Pixmap, cx: f32, cy: f32, knock: bool) {
-    let dy = if knock { 3.0 } else { 0.0 };
-    let y = cy + dy;
-
-    // Cushion
-    fill_round_rect(
-        pm,
-        cx - 70.0,
-        cy + 30.0,
-        140.0,
-        22.0,
-        11.0,
-        Some(SURFACE_KEY),
-        Some((INK, 3.2)),
-    );
-
-    // Fish body
-    let mut pb = PathBuilder::new();
-    pb.move_to(cx - 58.0, y + 6.0);
-    pb.cubic_to(cx - 58.0, y - 42.0, cx - 16.0, y - 48.0, cx + 12.0, y - 45.0);
-    pb.cubic_to(cx + 48.0, y - 40.0, cx + 62.0, y - 14.0, cx + 58.0, y + 14.0);
-    pb.cubic_to(cx + 52.0, y + 34.0, cx + 16.0, y + 34.0, cx - 24.0, y + 34.0);
-    pb.cubic_to(cx - 48.0, y + 34.0, cx - 58.0, y + 22.0, cx - 58.0, y + 6.0);
-    pb.close();
-    if let Some(p) = pb.finish() {
-        pm.fill_path(&p, &gray_paint(SURFACE), FillRule::Winding, Transform::identity(), None);
-        let st = Stroke {
-            width: 4.2,
-            line_join: LineJoin::Round,
-            ..Stroke::default()
-        };
-        pm.stroke_path(&p, &gray_paint(INK), &st, Transform::identity(), None);
-    }
-
-    // Mouth slit & hole
-    stroke_line(pm, cx - 46.0, y + 3.0, cx + 12.0, y + 3.0, INK, 4.8);
-    fill_circle(pm, cx + 18.0, y + 3.0, 8.0, Some(INK), None);
-
-    // Wood grain curve
-    let mut gpb = PathBuilder::new();
-    gpb.move_to(cx - 34.0, y - 20.0);
-    gpb.quad_to(cx, y - 32.0, cx + 30.0, y - 18.0);
-    if let Some(gp) = gpb.finish() {
-        let st = Stroke {
-            width: 2.8,
-            line_cap: LineCap::Round,
-            ..Stroke::default()
-        };
-        pm.stroke_path(&gp, &gray_paint(INK_MUTED), &st, Transform::identity(), None);
-    }
-
-    if knock {
-        for (x0, y0, x1, y1) in [
-            (cx - 26.0, y - 58.0, cx - 52.0, y - 80.0),
-            (cx - 4.0, y - 64.0, cx - 4.0, y - 90.0),
-            (cx + 22.0, y - 58.0, cx + 48.0, y - 80.0),
-        ] {
-            stroke_line(pm, x0, y0, x1, y1, INK, 3.8);
-        }
-    }
-}
-
-fn draw_mallet_big(
+fn draw_gif_stage(
     pm: &mut Pixmap,
-    hand_x: f32,
-    hand_y: f32,
-    fish_hit_x: f32,
-    fish_hit_y: f32,
-    knock: bool,
+    fonts: &Fonts,
+    cfg: &WorkModeConfig,
+    rt: &WorkRuntime,
+    prog: &WorkProgress,
 ) {
-    let (hx, hy) = if knock {
-        (fish_hit_x, fish_hit_y)
-    } else {
-        (fish_hit_x - 26.0, fish_hit_y - 50.0)
-    };
-    stroke_line(pm, hand_x, hand_y, hx, hy, INK, 5.5);
-    fill_circle(pm, hx, hy, 12.5, Some(INK), None);
-    fill_circle(pm, hx - 3.0, hy - 3.0, 3.4, Some(PAPER), None);
+    let r = clock_gif_stage_rect();
+
+    if let Some(ref gif) = rt.gif {
+        // No frame line: let the GIF float directly on the paper background.
+        // Keep the region pure black/white so the fast A2 waveform reproduces it accurately.
+        fill_rect_fast(pm, r.x, r.y, r.w, r.h, PAPER);
+        let inner_x = r.x + 12.0;
+        let inner_y = r.y + 12.0;
+        let fx = inner_x + ((GIF_INNER_MAX_W as f32 - gif.width as f32) * 0.5).max(0.0);
+        let fy = inner_y + ((GIF_INNER_MAX_H as f32 - gif.height as f32) * 0.5).max(0.0);
+        gif_stage::blit_frame_to_pixmap(
+            pm,
+            gif.current_frame(),
+            gif.width,
+            gif.height,
+            fx.round() as u32,
+            fy.round() as u32,
+        );
+        if gif.paused {
+            let txt = "已暂停 · 轻点继续";
+            let fsz = 15.0f32;
+            let tw = measure_text(&fonts.cjk_bold, &fonts.bold, fsz, txt);
+            let w = tw + 28.0;
+            let h = 32.0f32;
+            let x = r.x + (r.w - w) * 0.5;
+            let y = r.y + r.h - h - 16.0;
+            fill_round_rect(pm, x, y, w, h, 16.0, Some(PAPER), Some((INK, 1.4)));
+            draw_centered_bold_cjk(pm, fonts, fsz, x, y, w, h, txt, INK);
+        }
+        draw_banner_overlay(pm, fonts, cfg, rt, prog);
+        return;
+    }
+
+    fill_round_rect(pm, r.x, r.y, r.w, r.h, 18.0, Some(SURFACE), None);
+    let cx = r.x + r.w * 0.5;
+    let icon_w = 66.0f32;
+    let icon_h = 48.0f32;
+    let icon_x = cx - icon_w * 0.5;
+    let icon_y = r.y + 130.0;
+    fill_round_rect(pm, icon_x, icon_y, icon_w, icon_h, 10.0, Some(PAPER), Some((LINE_LIGHT, 1.4)));
+    let mut tri = PathBuilder::new();
+    tri.move_to(cx - 8.0, icon_y + 12.0);
+    tri.line_to(cx + 13.0, icon_y + 24.0);
+    tri.line_to(cx - 8.0, icon_y + 36.0);
+    tri.close();
+    if let Some(p) = tri.finish() {
+        pm.fill_path(&p, &gray_paint(INK_DISABLED), FillRule::Winding, ui_transform(), None);
+    }
+
+    if let Some(ref err) = rt.gif_error {
+        let title = "GIF 加载失败";
+        let tw = measure_text(&fonts.cjk_bold, &fonts.bold, 22.0, title);
+        draw_bold_cjk(pm, fonts, 22.0, cx - tw * 0.5, icon_y + 74.0, title, INK);
+        let detail = truncate_text(
+            &fonts.cjk_bold,
+            &fonts.bold,
+            15.0,
+            &format!("{} · {}", cfg.gif_path, err),
+            CONTENT_W - 40.0,
+        );
+        let dw = measure_text(&fonts.cjk_bold, &fonts.bold, 15.0, &detail);
+        draw_bold_cjk(pm, fonts, 15.0, cx - dw * 0.5, icon_y + 112.0, &detail, INK_MUTED);
+        let path_line = format!("文件夹：{}", GIF_DIR);
+        let pw = measure_text(&fonts.cjk_bold, &fonts.bold, 14.0, &path_line);
+        draw_bold_cjk(pm, fonts, 14.0, cx - pw * 0.5, icon_y + 142.0, &path_line, INK_MUTED);
+        let hint = "手机扫码上传请到「手机传输」页，或轻点此处打开设置";
+        let hw = measure_text(&fonts.cjk_bold, &fonts.bold, 13.0, hint);
+        draw_bold_cjk(pm, fonts, 13.0, cx - hw * 0.5, icon_y + 176.0, hint, INK_DISABLED);
+        draw_banner_overlay(pm, fonts, cfg, rt, prog);
+        return;
+    }
+
+    let title = "GIF 动图区域";
+    let tw = measure_text(&fonts.cjk_bold, &fonts.bold, 22.0, title);
+    draw_bold_cjk(pm, fonts, 22.0, cx - tw * 0.5, icon_y + 74.0, title, INK_SUB);
+    let l1 = "用手机扫码上传，或把 .gif 文件放入：";
+    let w1 = measure_text(&fonts.cjk_bold, &fonts.bold, 15.0, l1);
+    draw_bold_cjk(pm, fonts, 15.0, cx - w1 * 0.5, icon_y + 112.0, l1, INK_MUTED);
+    let w2 = measure_text(&fonts.cjk_bold, &fonts.bold, 15.0, GIF_DIR);
+    draw_bold_cjk(pm, fonts, 15.0, cx - w2 * 0.5, icon_y + 136.0, GIF_DIR, INK_SUB);
+    let l3 = "在「牛马设置 → 手机传输」页扫码，或在「GIF 动图」页选择";
+    let w3 = measure_text(&fonts.cjk_bold, &fonts.bold, 15.0, l3);
+    draw_bold_cjk(pm, fonts, 15.0, cx - w3 * 0.5, icon_y + 168.0, l3, INK_MUTED);
+    let hint = "轻点此处也可打开设置";
+    let wh = measure_text(&fonts.cjk_bold, &fonts.bold, 13.0, hint);
+    draw_bold_cjk(pm, fonts, 13.0, cx - wh * 0.5, icon_y + 202.0, hint, INK_DISABLED);
+    draw_banner_overlay(pm, fonts, cfg, rt, prog);
 }
 
 fn draw_reminder_icon(pm: &mut Pixmap, kind: ReminderKind, cx: f32, cy: f32, s: f32, color: u8) {
@@ -776,7 +695,7 @@ fn draw_reminder_icon(pm: &mut Pixmap, kind: ReminderKind, cx: f32, cy: f32, s: 
                         line_join: LineJoin::Round,
                         ..Stroke::default()
                     };
-                    pm.stroke_path(&p, &gray_paint(color), &st, Transform::identity(), None);
+                    pm.stroke_path(&p, &gray_paint(color), &st, ui_transform(), None);
                 }
             }
         }
@@ -808,7 +727,7 @@ fn draw_reminder_icon(pm: &mut Pixmap, kind: ReminderKind, cx: f32, cy: f32, s: 
                     width: sw,
                     ..Stroke::default()
                 };
-                pm.stroke_path(&p, &gray_paint(color), &st, Transform::identity(), None);
+                pm.stroke_path(&p, &gray_paint(color), &st, ui_transform(), None);
             }
             fill_circle(pm, cx, cy, 0.12 * s, Some(color), None);
         }
@@ -886,12 +805,12 @@ fn draw_fs_timer_badge(pm: &mut Pixmap, fonts: &Fonts, cfg: &WorkModeConfig, rt:
     } else {
         format!("{}s 后自动返回", rt.rem_countdown_sec)
     };
-    let tbw = measure_text(&fonts.cjk_bold, &fonts.bold, 18.0, &timer_badge) + 32.0;
-    fill_round_rect(pm, WIDTH as f32 - 30.0 - tbw, 22.0, tbw, 36.0, 18.0, None, Some((140, 1.8)));
+    let tbw = measure_text(&fonts.cjk_bold, &fonts.bold, 17.0, &timer_badge) + 30.0;
+    fill_round_rect(pm, WIDTH as f32 - 30.0 - tbw, 22.0, tbw, 36.0, 18.0, None, Some((190, 1.4)));
     draw_centered_bold_cjk(
         pm,
         fonts,
-        18.0,
+        17.0,
         WIDTH as f32 - 30.0 - tbw,
         22.0,
         tbw,
@@ -903,25 +822,25 @@ fn draw_fs_timer_badge(pm: &mut Pixmap, fonts: &Fonts, cfg: &WorkModeConfig, rt:
 
 fn draw_kegel_dots_block(pm: &mut Pixmap, fonts: &Fonts, rt: &WorkRuntime) {
     let dr = fs_kegel_dots_rect();
-    fill_round_rect(pm, dr.x, dr.y, dr.w, dr.h, 31.0, None, Some((80, 1.8)));
+    fill_round_rect(pm, dr.x, dr.y, dr.w, dr.h, 31.0, None, Some((96, 1.4)));
     let step = 42.0f32;
     let x0 = dr.x + (dr.w - 9.0 * step) * 0.5;
     let cy = dr.y + dr.h * 0.5;
     for i in 0..10u8 {
         let cx = x0 + (i as f32) * step;
         if i < rt.kegel_reps {
-            fill_circle(pm, cx, cy, 13.0, Some(PAPER), None);
+            fill_circle(pm, cx, cy, 12.5, Some(PAPER), None);
         } else {
-            fill_circle(pm, cx, cy, 13.0, None, Some((PAPER, 3.0)));
+            fill_circle(pm, cx, cy, 12.5, None, Some((PAPER, 2.4)));
         }
     }
     let rep_msg = if rt.kegel_reps >= 10 {
-        "已完成 10 / 10 次！点击下方按钮收工".to_string()
+        "已完成 10 / 10 次 · 点击下方按钮收工".to_string()
     } else {
-        format!("轻点圆点记录次数（已完成 {} / 10 次）", rt.kegel_reps)
+        format!("已完成 {} / 10 次 · 轻点圆点打卡", rt.kegel_reps)
     };
-    let rw = measure_text(&fonts.cjk_bold, &fonts.bold, 19.0, &rep_msg);
-    draw_bold_cjk(pm, fonts, 19.0, (WIDTH as f32 - rw) * 0.5, 696.0, &rep_msg, 204);
+    let rw = measure_text(&fonts.cjk_bold, &fonts.bold, 18.0, &rep_msg);
+    draw_bold_cjk(pm, fonts, 18.0, (WIDTH as f32 - rw) * 0.5, 697.0, &rep_msg, 196);
 }
 
 pub fn render_fullscreen_reminder(
@@ -930,69 +849,77 @@ pub fn render_fullscreen_reminder(
     rt: &WorkRuntime,
     now: DateTime<FixedOffset>,
 ) -> Pixmap {
-    let mut pm = Pixmap::new(WIDTH, HEIGHT).unwrap();
+    let mut pm = new_screen_pixmap();
     pm.fill(Color::BLACK);
 
     let prog = compute_work_progress(cfg, now, rt.stats.extra_salary_earned);
 
     if rt.fullscreen_mode == FullscreenMode::OffWork {
-        // Topbar
         let top_l = format!("{} · 准点下班打卡", format_hm(cfg.end_minutes));
-        draw_bold_cjk(&mut pm, fonts, 22.0, 30.0, 28.0, &top_l, PAPER);
+        draw_bold_cjk(&mut pm, fonts, 20.0, 30.0, 28.0, &top_l, PAPER);
         let badge = "搬砖进度 100%";
-        let bw = measure_text(&fonts.cjk_bold, &fonts.bold, 18.0, badge) + 32.0;
-        fill_round_rect(&mut pm, WIDTH as f32 - 30.0 - bw, 22.0, bw, 36.0, 18.0, None, Some((PAPER, 2.0)));
-        draw_centered_bold_cjk(&mut pm, fonts, 18.0, WIDTH as f32 - 30.0 - bw, 22.0, bw, 36.0, badge, PAPER);
-        stroke_line_butt(&mut pm, 30.0, 74.0, WIDTH as f32 - 30.0, 74.0, 56, 1.5);
+        let bw = measure_text(&fonts.cjk_bold, &fonts.bold, 17.0, badge) + 30.0;
+        fill_round_rect(&mut pm, WIDTH as f32 - 30.0 - bw, 22.0, bw, 36.0, 18.0, None, Some((190, 1.4)));
+        draw_centered_bold_cjk(&mut pm, fonts, 17.0, WIDTH as f32 - 30.0 - bw, 22.0, bw, 36.0, badge, PAPER);
+        stroke_line_butt(&mut pm, 30.0, 74.0, WIDTH as f32 - 30.0, 74.0, 72, 1.2);
 
-        // Celebrating Cow throwing tie
-        draw_offwork_cow(&mut pm, WIDTH as f32 * 0.5, 250.0);
+        draw_offwork_cow(&mut pm, WIDTH as f32 * 0.5, 244.0);
 
-        // Title & Subtitle
         let title = "今日搬砖结束，快跑！";
-        let tsz = fit_text_size(&fonts.cjk_bold, &fonts.bold, 58.0, 42.0, title, WIDTH as f32 - 60.0);
+        let tsz = fit_text_size(&fonts.cjk_bold, &fonts.bold, 56.0, 42.0, title, WIDTH as f32 - 60.0);
         let tw = measure_text(&fonts.cjk_bold, &fonts.bold, tsz, title);
-        draw_bold_cjk(&mut pm, fonts, tsz, (WIDTH as f32 - tw) * 0.5, 420.0, title, PAPER);
+        draw_bold_cjk(&mut pm, fonts, tsz, (WIDTH as f32 - tw) * 0.5, 412.0, title, PAPER);
 
         let sub = "关掉电脑，把烦恼留在工位，今晚的时间属于你自己";
-        let ssz = fit_text_size(&fonts.cjk_bold, &fonts.bold, 24.0, 18.0, sub, WIDTH as f32 - 70.0);
+        let ssz = fit_text_size(&fonts.cjk_bold, &fonts.bold, 23.0, 18.0, sub, WIDTH as f32 - 70.0);
         let sw = measure_text(&fonts.cjk_bold, &fonts.bold, ssz, sub);
-        draw_bold_cjk(&mut pm, fonts, ssz, (WIDTH as f32 - sw) * 0.5, 504.0, sub, 224);
+        draw_bold_cjk(&mut pm, fonts, ssz, (WIDTH as f32 - sw) * 0.5, 494.0, sub, 208);
 
-        // 3-Column Stats Box
+        let sec_lbl = "今日战报";
+        let slw = measure_text(&fonts.cjk_bold, &fonts.bold, 16.0, sec_lbl);
+        draw_bold_cjk(
+            &mut pm,
+            fonts,
+            16.0,
+            (WIDTH as f32 - slw) * 0.5,
+            558.0,
+            sec_lbl,
+            180,
+        );
+
         let bx = 30.0f32;
-        let by = 590.0f32;
+        let by = 592.0f32;
         let bw_box = WIDTH as f32 - 60.0;
-        let bh_box = 132.0f32;
-        fill_round_rect(&mut pm, bx, by, bw_box, bh_box, 18.0, None, Some((PAPER, 2.5)));
+        let bh_box = 136.0f32;
+        fill_round_rect(&mut pm, bx, by, bw_box, bh_box, 16.0, None, Some((200, 1.6)));
         let col_w = bw_box / 3.0;
-        stroke_line_butt(&mut pm, bx + col_w, by + 12.0, bx + col_w, by + bh_box - 12.0, 72, 1.5);
-        stroke_line_butt(&mut pm, bx + 2.0 * col_w, by + 12.0, bx + 2.0 * col_w, by + bh_box - 12.0, 72, 1.5);
+        stroke_line_butt(&mut pm, bx + col_w, by + 16.0, bx + col_w, by + bh_box - 16.0, 96, 1.0);
+        stroke_line_butt(&mut pm, bx + 2.0 * col_w, by + 16.0, bx + 2.0 * col_w, by + bh_box - 16.0, 96, 1.0);
 
         let earned_str = if cfg.monthly_salary > 0.0 {
             format!("¥{:.2}", prog.daily_salary + rt.stats.extra_salary_earned)
         } else {
             "无价".to_string()
         };
+        let work_hours = cfg.daily_work_seconds() / 3600.0;
         let cols = [
             ("今日入账", earned_str),
-            ("累计敲木鱼", format!("{} 次", rt.stats.total_knocks)),
+            ("今日工时", format!("{:.1} 小时", work_hours)),
             ("健康打卡", format!("{} 次", rt.stats.health_checkins)),
         ];
         for (i, (lbl, val)) in cols.iter().enumerate() {
             let cx = bx + (i as f32) * col_w;
-            draw_centered_bold_cjk(&mut pm, fonts, 19.0, cx, by + 20.0, col_w, 28.0, lbl, 204);
-            let vsz = fit_text_size(&fonts.bold, &fonts.cjk_bold, 34.0, 22.0, val, col_w - 20.0);
-            draw_centered_bold_num(&mut pm, fonts, vsz, cx, by + 62.0, col_w, 46.0, val, PAPER);
+            draw_centered_bold_cjk(&mut pm, fonts, 18.0, cx, by + 22.0, col_w, 26.0, lbl, 196);
+            let vsz = fit_text_size(&fonts.bold, &fonts.cjk_bold, 35.0, 22.0, val, col_w - 20.0);
+            draw_centered_bold_num(&mut pm, fonts, vsz, cx, by + 66.0, col_w, 46.0, val, PAPER);
         }
 
         let cta = fs_cta_rect(true);
         fill_round_rect(&mut pm, cta.x, cta.y, cta.w, cta.h, 16.0, Some(PAPER), None);
-        draw_centered_bold_cjk(&mut pm, fonts, 28.0, cta.x, cta.y, cta.w, cta.h, "明天再战，返回主屏", INK);
+        draw_centered_bold_cjk(&mut pm, fonts, 27.0, cta.x, cta.y, cta.w, cta.h, "明天再战，返回主屏", INK);
         return pm;
     }
 
-    // Health Reminder Variant
     let fallback = ReminderItem {
         kind: ReminderKind::Kegel,
         label: "提肛".to_string(),
@@ -1007,25 +934,25 @@ pub fn render_fullscreen_reminder(
     let copy = get_reminder_display_copy(item, &prog, cfg.stealth_mode);
 
     let top_l = format!("定时健康提醒 · {:02}:{:02}", now.hour(), now.minute());
-    draw_bold_cjk(&mut pm, fonts, 21.0, 30.0, 28.0, &top_l, PAPER);
+    draw_bold_cjk(&mut pm, fonts, 20.0, 30.0, 28.0, &top_l, PAPER);
     draw_fs_timer_badge(&mut pm, fonts, cfg, rt);
-    stroke_line_butt(&mut pm, 30.0, 74.0, WIDTH as f32 - 30.0, 74.0, 56, 1.5);
+    stroke_line_butt(&mut pm, 30.0, 74.0, WIDTH as f32 - 30.0, 74.0, 72, 1.2);
 
-    // Big white circle + icon
-    fill_circle(&mut pm, WIDTH as f32 * 0.5, 226.0, 88.0, None, Some((PAPER, 4.0)));
-    draw_reminder_icon(&mut pm, item.kind, WIDTH as f32 * 0.5, 226.0, 96.0, PAPER);
+    // Filled white disc + crisp black icon
+    let cx = WIDTH as f32 * 0.5;
+    let cy = 222.0f32;
+    fill_circle(&mut pm, cx, cy, 80.0, Some(PAPER), None);
+    fill_circle(&mut pm, cx, cy, 94.0, None, Some((72, 1.4)));
+    draw_reminder_icon(&mut pm, item.kind, cx, cy, 82.0, INK);
 
-    // Title
-    let tsz = fit_text_size(&fonts.cjk_bold, &fonts.bold, 64.0, 40.0, &copy.title, WIDTH as f32 - 64.0);
+    let tsz = fit_text_size(&fonts.cjk_bold, &fonts.bold, 60.0, 40.0, &copy.title, WIDTH as f32 - 64.0);
     let tw = measure_text(&fonts.cjk_bold, &fonts.bold, tsz, &copy.title);
-    draw_bold_cjk(&mut pm, fonts, tsz, (WIDTH as f32 - tw) * 0.5, 360.0, &copy.title, PAPER);
+    draw_bold_cjk(&mut pm, fonts, tsz, (WIDTH as f32 - tw) * 0.5, 356.0, &copy.title, PAPER);
 
-    // Subtitle
-    let ssz = fit_text_size(&fonts.cjk_bold, &fonts.bold, 26.0, 19.0, &copy.sub, WIDTH as f32 - 80.0);
+    let ssz = fit_text_size(&fonts.cjk_bold, &fonts.bold, 24.0, 19.0, &copy.sub, WIDTH as f32 - 80.0);
     let sw = measure_text(&fonts.cjk_bold, &fonts.bold, ssz, &copy.sub);
-    draw_bold_cjk(&mut pm, fonts, ssz, (WIDTH as f32 - sw) * 0.5, 456.0, &copy.sub, 224);
+    draw_bold_cjk(&mut pm, fonts, ssz, (WIDTH as f32 - sw) * 0.5, 450.0, &copy.sub, 208);
 
-    // 10-dot Kegel tracker
     if copy.has_dots {
         draw_kegel_dots_block(&mut pm, fonts, rt);
     }
@@ -1035,27 +962,43 @@ pub fn render_fullscreen_reminder(
     draw_centered_bold_cjk(
         &mut pm,
         fonts,
-        28.0,
+        26.0,
         cta.x,
         cta.y,
         cta.w,
-        cta.h,
-        "已完成，返回主屏（健康 +10）",
+        48.0,
+        "已完成，返回主屏",
         INK,
+    );
+    draw_centered_bold_cjk(
+        &mut pm,
+        fonts,
+        15.0,
+        cta.x,
+        cta.y + 48.0,
+        cta.w,
+        22.0,
+        "健康打卡 +10",
+        INK_MUTED,
     );
 
     let nb = fs_next_btn_rect();
-    fill_round_rect(&mut pm, nb.x, nb.y, nb.w, nb.h, 25.0, None, Some((120, 1.8)));
-    draw_centered_bold_cjk(&mut pm, fonts, 20.0, nb.x, nb.y, nb.w, nb.h, "换一条提醒", PAPER);
+    fill_round_rect(&mut pm, nb.x, nb.y, nb.w, nb.h, 12.0, None, Some((160, 1.4)));
+    draw_centered_bold_cjk(&mut pm, fonts, 18.0, nb.x, nb.y, nb.w, nb.h, "换一条提醒", PAPER);
 
     let sb = fs_stealth_btn_rect();
-    fill_round_rect(&mut pm, sb.x, sb.y, sb.w, sb.h, 25.0, None, Some((120, 1.8)));
     let stxt = if cfg.stealth_mode {
         "暗语防社死: 开"
     } else {
         "切换暗语防社死"
     };
-    draw_centered_bold_cjk(&mut pm, fonts, 20.0, sb.x, sb.y, sb.w, sb.h, stxt, PAPER);
+    if cfg.stealth_mode {
+        fill_round_rect(&mut pm, sb.x, sb.y, sb.w, sb.h, 12.0, Some(PAPER), None);
+        draw_centered_bold_cjk(&mut pm, fonts, 18.0, sb.x, sb.y, sb.w, sb.h, stxt, INK);
+    } else {
+        fill_round_rect(&mut pm, sb.x, sb.y, sb.w, sb.h, 12.0, None, Some((160, 1.4)));
+        draw_centered_bold_cjk(&mut pm, fonts, 18.0, sb.x, sb.y, sb.w, sb.h, stxt, PAPER);
+    }
 
     pm
 }
@@ -1079,7 +1022,7 @@ fn draw_offwork_cow(pm: &mut Pixmap, cx: f32, cy: f32) {
     tie.line_to(tx + 28.0, ty - 4.0);
     tie.close();
     if let Some(p) = tie.finish() {
-        pm.fill_path(&p, &gray_paint(PAPER), FillRule::Winding, Transform::identity(), None);
+        pm.fill_path(&p, &gray_paint(PAPER), FillRule::Winding, ui_transform(), None);
     }
 
     // Body + arms + legs (white strokes on black)
@@ -1096,7 +1039,7 @@ fn draw_offwork_cow(pm: &mut Pixmap, cx: f32, cy: f32) {
         hp.quad_to(cx + side * 46.0, cy - 84.0, cx + side * 20.0, cy - 78.0);
         if let Some(p) = hp.finish() {
             let st = Stroke { width: 4.5, line_cap: LineCap::Round, ..Stroke::default() };
-            pm.stroke_path(&p, &gray_paint(PAPER), &st, Transform::identity(), None);
+            pm.stroke_path(&p, &gray_paint(PAPER), &st, ui_transform(), None);
         }
         fill_round_rect(pm, cx + side * 50.0 - 12.0, cy - 42.0, 24.0, 14.0, 7.0, Some(INK), Some((PAPER, 4.0)));
     }
@@ -1122,8 +1065,9 @@ fn draw_offwork_cow(pm: &mut Pixmap, cx: f32, cy: f32) {
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum SettingsTab {
     Schedule,
-    PetAndText,
+    Gif,
     Reminders,
+    Phone,
 }
 
 #[derive(Clone)]
@@ -1131,11 +1075,10 @@ pub struct WorkSettingsState {
     pub tab: SettingsTab,
     pub cfg: WorkModeConfig,
     pub salary_input: String,
-    pub custom_knock_input: String,
-    pub custom_rem_input: String,
-    pub knock_page: usize,
     pub rem_page: usize,
     pub status_msg: String,
+    pub gif_files: Vec<GifFileInfo>,
+    pub gif_page: usize,
 }
 
 impl WorkSettingsState {
@@ -1149,12 +1092,26 @@ impl WorkSettingsState {
             tab: SettingsTab::Schedule,
             cfg: cfg.clone(),
             salary_input: sal,
-            custom_knock_input: String::new(),
-            custom_rem_input: String::new(),
-            knock_page: 0,
             rem_page: 0,
             status_msg: String::new(),
+            gif_files: gif_stage::list_gif_files(),
+            gif_page: 0,
         }
+    }
+
+    pub fn from_config_tab(cfg: &WorkModeConfig, tab: SettingsTab) -> Self {
+        let mut st = Self::from_config(cfg);
+        st.tab = tab;
+        st
+    }
+
+    pub fn refresh_gif_files(&mut self) {
+        self.gif_files = gif_stage::list_gif_files();
+        let total_pages = ((self.gif_files.len() + GIF_PER_PAGE - 1) / GIF_PER_PAGE).max(1);
+        if self.gif_page >= total_pages {
+            self.gif_page = total_pages - 1;
+        }
+        self.status_msg = format!("已刷新 GIF 列表（{} 个）", self.gif_files.len());
     }
 
     pub fn sync_salary_from_input(&mut self) {
@@ -1174,18 +1131,11 @@ pub enum WorkSettingsHit {
     SalaryDigit(char),
     SalaryBackspace,
     SalaryClear,
-    SelectPet(PetKind),
-    AdjustKnockInterval(i64),
-    ToggleKnockItem(usize),
-    AdjustKnockAmount(usize, i32),
-    DeleteKnockItem(usize),
-    KnockPrevPage,
-    KnockNextPage,
-    QuickKnockPhrase(usize),
-    ClearCustomInput,
-    KeyChar(char),
-    KeyBackspace,
-    SubmitCustom,
+    GifRefresh,
+    GifClear,
+    SelectGif(usize),
+    GifPrevPage,
+    GifNextPage,
     AdjustReminderInterval(i64),
     PreviewReminderNow,
     ToggleReminderStyle,
@@ -1203,10 +1153,9 @@ pub enum SettingsAction {
     SaveAndReturnToClock { preview_reminder: bool },
 }
 
-const QUICK_KNOCK_PHRASES: [&str; 5] = ["加薪", "快乐", "不加班", "发财", "早下班"];
 const QUICK_REM_PHRASES: [&str; 4] = ["深呼吸", "伸懒腰", "吃水果", "放松眼睛"];
-const KNOCK_STEPS: [u64; 8] = [2, 3, 4, 5, 8, 10, 15, 30];
 const REMINDER_STEPS: [u64; 7] = [5, 10, 15, 20, 30, 45, 60];
+const GIF_PER_PAGE: usize = 5;
 
 fn save_btn_rect() -> RectF {
     RectF::new(WIDTH as f32 - MARGIN - 144.0, 18.0, 144.0, 46.0)
@@ -1219,7 +1168,8 @@ fn seg_tab_rect(idx: usize) -> RectF {
     let seg_h = 56.0;
     let pad = 4.0;
     let gap = 4.0;
-    let tw = (seg_w - 2.0 * pad - 2.0 * gap) / 3.0;
+    let count = 4.0f32;
+    let tw = (seg_w - 2.0 * pad - (count - 1.0) * gap) / count;
     RectF::new(seg_x + pad + (idx as f32) * (tw + gap), seg_y + pad, tw, seg_h - 2.0 * pad)
 }
 
@@ -1283,58 +1233,6 @@ fn salary_keypad_rect(idx: usize) -> RectF {
     RectF::new(lx + (c as f32) * (cw + gap), 724.0 + (r as f32) * (ch + 10.0), cw, ch)
 }
 
-fn pet_choice_rect(idx: usize, total: usize) -> RectF {
-    let right_edge = WIDTH as f32 - MARGIN - 20.0;
-    let n = total.max(1);
-    let gap = if n <= 3 { 10.0 } else { 8.0 };
-    let max_span = 530.0f32;
-    let w = if n <= 3 {
-        114.0
-    } else {
-        ((max_span - (n - 1) as f32 * gap) / n as f32).clamp(64.0, 114.0)
-    };
-    let x0 = right_edge - (n as f32 * w + (n - 1) as f32 * gap);
-    RectF::new(x0 + (idx as f32) * (w + gap), 178.0, w, 46.0)
-}
-
-fn knock_interval_rect(is_plus: bool) -> RectF {
-    let right_edge = WIDTH as f32 - MARGIN - 20.0;
-    if is_plus {
-        RectF::new(right_edge - 64.0, 236.0, 64.0, 44.0)
-    } else {
-        RectF::new(right_edge - 64.0 - 110.0 - 64.0, 236.0, 64.0, 44.0)
-    }
-}
-
-fn knock_row_rect(row: usize) -> RectF {
-    RectF::new(MARGIN + 16.0, 306.0 + (row as f32) * 54.0, CONTENT_W - 32.0, 48.0)
-}
-
-fn knock_toggle_rect(row: usize) -> RectF {
-    let r = knock_row_rect(row);
-    RectF::new(r.x, r.y, 190.0, r.h)
-}
-
-fn knock_amt_btn_rect(row: usize, btn_idx: usize) -> RectF {
-    let r = knock_row_rect(row);
-    let right = r.x + r.w;
-    let bw = 54.0;
-    let gap = 6.0;
-    let val_w = 88.0;
-    let x3 = right - bw;
-    let x2 = x3 - gap - bw;
-    let xv = x2 - gap - val_w;
-    let x1 = xv - gap - bw;
-    let x0 = x1 - gap - bw;
-    let xs = [x0, x1, x2, x3];
-    RectF::new(xs[btn_idx], r.y + 3.0, bw, r.h - 6.0)
-}
-
-fn knock_del_btn_rect(row: usize) -> RectF {
-    let r = knock_row_rect(row);
-    RectF::new(r.x + 196.0, r.y + 5.0, 54.0, r.h - 10.0)
-}
-
 fn list_page_rect(is_next: bool) -> RectF {
     if is_next {
         RectF::new(WIDTH as f32 - MARGIN - 140.0, 524.0, 140.0, 38.0)
@@ -1343,14 +1241,28 @@ fn list_page_rect(is_next: bool) -> RectF {
     }
 }
 
-fn quick_knock_rect(idx: usize) -> RectF {
-    let gap = 8.0;
-    let cw = (CONTENT_W - 4.0 * gap) / 5.0;
-    RectF::new(MARGIN + (idx as f32) * (cw + gap), 570.0, cw, 44.0)
+fn gif_refresh_btn_rect() -> RectF {
+    RectF::new(MARGIN, 298.0, 162.0, 44.0)
 }
 
-fn custom_input_clear_rect() -> RectF {
-    RectF::new(WIDTH as f32 - MARGIN - 104.0, 632.0, 92.0, 42.0)
+fn gif_clear_btn_rect() -> RectF {
+    RectF::new(MARGIN + 176.0, 298.0, 140.0, 44.0)
+}
+
+fn gif_row_rect(row: usize) -> RectF {
+    RectF::new(MARGIN, 352.0 + (row as f32) * 82.0, CONTENT_W, 72.0)
+}
+
+fn gif_pager_rect(is_next: bool) -> RectF {
+    if is_next {
+        RectF::new(WIDTH as f32 - MARGIN - 140.0, 770.0, 140.0, 44.0)
+    } else {
+        RectF::new(MARGIN, 770.0, 140.0, 44.0)
+    }
+}
+
+fn phone_link_btn_rect() -> RectF {
+    RectF::new((WIDTH as f32 - 310.0) * 0.5, 836.0, 310.0, 46.0)
 }
 
 // Tab 3 (Reminders 2.0) coordinates
@@ -1396,79 +1308,82 @@ fn quick_rem_rect(idx: usize) -> RectF {
 }
 
 pub fn render_work_settings(fonts: &Fonts, st: &WorkSettingsState) -> Pixmap {
-    let mut pm = Pixmap::new(WIDTH, HEIGHT).unwrap();
+    let mut pm = new_screen_pixmap();
     pm.fill(Color::WHITE);
 
     draw_bold_cjk(&mut pm, fonts, 34.0, MARGIN, 18.0, "牛马模式设置", INK);
     let sbtn = save_btn_rect();
-    fill_round_rect(&mut pm, sbtn.x, sbtn.y, sbtn.w, sbtn.h, 10.0, Some(INK), None);
-    draw_centered_bold_cjk(&mut pm, fonts, 22.0, sbtn.x, sbtn.y, sbtn.w, sbtn.h, "保存返回", PAPER);
-    stroke_line_butt(&mut pm, MARGIN, 78.0, WIDTH as f32 - MARGIN, 78.0, INK, 2.0);
+    fill_round_rect(&mut pm, sbtn.x, sbtn.y, sbtn.w, sbtn.h, 12.0, Some(INK), None);
+    draw_centered_bold_cjk(&mut pm, fonts, 21.0, sbtn.x, sbtn.y, sbtn.w, sbtn.h, "保存返回", PAPER);
+    stroke_line_butt(&mut pm, MARGIN, 78.0, WIDTH as f32 - MARGIN, 78.0, INK, 1.6);
 
-    fill_round_rect(&mut pm, MARGIN, 94.0, CONTENT_W, 56.0, 10.0, Some(SURFACE), None);
+    fill_round_rect(&mut pm, MARGIN, 94.0, CONTENT_W, 56.0, 12.0, Some(SURFACE), None);
     let tabs = [
         (SettingsTab::Schedule, "上班与薪资"),
-        (SettingsTab::PetAndText, "木鱼与文案"),
+        (SettingsTab::Gif, "GIF 动图"),
         (SettingsTab::Reminders, "健康提醒"),
+        (SettingsTab::Phone, "手机传输"),
     ];
     for (i, (tab, lbl)) in tabs.iter().enumerate() {
         let tr = seg_tab_rect(i);
         let active = st.tab == *tab;
         if active {
-            fill_round_rect(&mut pm, tr.x, tr.y, tr.w, tr.h, 7.0, Some(INK), None);
+            fill_round_rect(&mut pm, tr.x, tr.y, tr.w, tr.h, 9.0, Some(INK), None);
         }
         draw_centered_bold_cjk(
             &mut pm,
             fonts,
-            22.0,
+            19.0,
             tr.x,
             tr.y,
             tr.w,
             tr.h,
             lbl,
-            if active { PAPER } else { INK },
+            if active { PAPER } else { INK_SUB },
         );
     }
 
     match st.tab {
         SettingsTab::Schedule => render_tab_schedule(&mut pm, fonts, st),
-        SettingsTab::PetAndText => render_tab_pet_and_text(&mut pm, fonts, st),
+        SettingsTab::Gif => render_tab_gif(&mut pm, fonts, st),
         SettingsTab::Reminders => render_tab_reminders(&mut pm, fonts, st),
+        SettingsTab::Phone => render_tab_phone(&mut pm, fonts, st),
     }
 
     pm
 }
 
 fn draw_step_btn(pm: &mut Pixmap, fonts: &Fonts, r: RectF, label: &str) {
-    fill_round_rect(pm, r.x, r.y, r.w, r.h, 8.0, Some(PAPER), Some((LINE_LIGHT, 1.4)));
-    draw_centered_bold_num(pm, fonts, 19.0, r.x, r.y, r.w, r.h, label, INK);
+    fill_round_rect(pm, r.x, r.y, r.w, r.h, 9.0, Some(PAPER), Some((LINE_LIGHT, 1.0)));
+    draw_centered_bold_num(pm, fonts, 18.0, r.x, r.y, r.w, r.h, label, INK);
 }
 
 fn render_tab_schedule(pm: &mut Pixmap, fonts: &Fonts, st: &WorkSettingsState) {
     fill_round_rect(pm, MARGIN, 166.0, CONTENT_W, 70.0, 14.0, Some(SURFACE), None);
-    draw_bold_cjk(pm, fonts, 24.0, MARGIN + 20.0, 188.0, "时钟牛马模式（桌面宠物）", INK);
-    let tb = toggle_enabled_rect();
-    let on = st.cfg.enabled;
-    fill_round_rect(
-        pm,
-        tb.x,
-        tb.y,
-        tb.w,
-        tb.h,
-        10.0,
-        Some(if on { INK } else { PAPER }),
-        if on { None } else { Some((LINE_LIGHT, 1.5)) },
-    );
-    draw_centered_bold_cjk(
+    draw_bold_cjk(pm, fonts, 23.0, MARGIN + 20.0, 176.0, "桌面牛马模式", INK);
+    draw_bold_cjk(
         pm,
         fonts,
-        22.0,
-        tb.x,
-        tb.y,
-        tb.w,
-        tb.h,
-        if on { "已开启" } else { "已关闭" },
-        if on { PAPER } else { INK_SUB },
+        15.0,
+        MARGIN + 20.0,
+        204.0,
+        "桌面 GIF · 薪资计时 · 健康提醒",
+        INK_MUTED,
+    );
+    let on = st.cfg.enabled;
+    let sw_x = WIDTH as f32 - MARGIN - 20.0 - 92.0;
+    let sw_y = 180.0f32;
+    draw_switch(pm, sw_x, sw_y, 92.0, 42.0, on);
+    let state_txt = if on { "已开启" } else { "已关闭" };
+    let stw = measure_text(&fonts.cjk_bold, &fonts.bold, 19.0, state_txt);
+    draw_bold_cjk(
+        pm,
+        fonts,
+        19.0,
+        sw_x - 14.0 - stw,
+        centered_text_top(fonts, 19.0, sw_y + 21.0),
+        state_txt,
+        if on { INK_SUB } else { INK_MUTED },
     );
 
     fill_round_rect(pm, MARGIN, 248.0, CONTENT_W, 272.0, 14.0, Some(SURFACE), None);
@@ -1478,7 +1393,15 @@ fn render_tab_schedule(pm: &mut Pixmap, fonts: &Fonts, st: &WorkSettingsState) {
     ];
     for (title, val, r_idx) in rows {
         let y = if r_idx == 0 { 266.0 } else { 334.0 };
-        draw_bold_cjk(pm, fonts, 24.0, MARGIN + 20.0, y + 10.0, title, INK);
+        draw_bold_cjk(
+            pm,
+            fonts,
+            23.0,
+            MARGIN + 20.0,
+            centered_text_top(fonts, 23.0, y + 24.0),
+            title,
+            INK,
+        );
         let labels = ["-30", "-5", "+5", "+30"];
         for (bi, lbl) in labels.iter().enumerate() {
             draw_step_btn(pm, fonts, time_step_rect(r_idx, bi), lbl);
@@ -1487,35 +1410,15 @@ fn render_tab_schedule(pm: &mut Pixmap, fonts: &Fonts, st: &WorkSettingsState) {
         let r_p5 = time_step_rect(r_idx, 2);
         let vx = r_m5.x + r_m5.w + 8.0;
         let vw = r_p5.x - 8.0 - vx;
-        fill_round_rect(pm, vx, y, vw, 48.0, 8.0, Some(PAPER), Some((INK, 1.8)));
-        draw_centered_bold_num(pm, fonts, 26.0, vx, y, vw, 48.0, &val, INK);
+        fill_round_rect(pm, vx, y, vw, 48.0, 10.0, Some(PAPER), Some((INK, 1.6)));
+        draw_centered_bold_num(pm, fonts, 27.0, vx, y, vw, 48.0, &val, INK);
     }
 
     const WK_SHORT: [&str; 7] = ["一", "二", "三", "四", "五", "六", "日"];
     for (i, lbl) in WK_SHORT.iter().enumerate() {
         let r = weekday_chip_rect(i);
         let active = st.cfg.workdays[i];
-        fill_round_rect(
-            pm,
-            r.x,
-            r.y,
-            r.w,
-            r.h,
-            10.0,
-            Some(if active { INK } else { PAPER }),
-            if active { None } else { Some((LINE_LIGHT, 1.4)) },
-        );
-        draw_centered_bold_cjk(
-            pm,
-            fonts,
-            22.0,
-            r.x,
-            r.y,
-            r.w,
-            r.h,
-            lbl,
-            if active { PAPER } else { INK_SUB },
-        );
+        draw_choice_chip(pm, fonts, r, lbl, active, 22.0);
     }
     let dur_mins = (st.cfg.end_minutes as i64 - st.cfg.start_minutes as i64).max(30);
     let wk_summary = format!(
@@ -1523,22 +1426,30 @@ fn render_tab_schedule(pm: &mut Pixmap, fonts: &Fonts, st: &WorkSettingsState) {
         st.cfg.workday_count(),
         format_duration_cn(dur_mins)
     );
-    draw_bold_cjk(pm, fonts, 19.0, MARGIN + 20.0, 482.0, &wk_summary, INK_SUB);
+    draw_bold_cjk(pm, fonts, 18.0, MARGIN + 20.0, 483.0, &wk_summary, INK_MUTED);
 
     fill_round_rect(pm, MARGIN, 532.0, CONTENT_W, 472.0, 14.0, Some(SURFACE), None);
-    draw_bold_cjk(pm, fonts, 23.0, MARGIN + 20.0, 558.0, "月薪 (元):", INK);
+    draw_bold_cjk(
+        pm,
+        fonts,
+        22.0,
+        MARGIN + 20.0,
+        centered_text_top(fonts, 22.0, 571.0),
+        "月薪 (元)",
+        INK,
+    );
 
     let clr_r = salary_clear_btn_rect();
     let box_x = MARGIN + 150.0;
     let box_w = clr_r.x - 12.0 - box_x;
-    fill_round_rect(pm, box_x, 548.0, box_w, 46.0, 8.0, Some(PAPER), Some((INK, 1.8)));
+    fill_round_rect(pm, box_x, 548.0, box_w, 46.0, 10.0, Some(PAPER), Some((INK, 1.6)));
     if st.salary_input.is_empty() {
         draw_bold_cjk(
             pm,
             fonts,
-            21.0,
+            19.0,
             box_x + 14.0,
-            560.0,
+            centered_text_top(fonts, 19.0, 571.0),
             "点击下方数字输入月薪",
             INK_DISABLED,
         );
@@ -1548,56 +1459,34 @@ fn render_tab_schedule(pm: &mut Pixmap, fonts: &Fonts, st: &WorkSettingsState) {
             fonts,
             26.0,
             box_x + 14.0,
-            556.0,
+            centered_num_top(fonts, 26.0, 571.0),
             &format!("¥ {}", st.salary_input),
             INK,
         );
     }
-    fill_round_rect(pm, clr_r.x, clr_r.y, clr_r.w, clr_r.h, 8.0, Some(SURFACE_KEY), None);
-    draw_centered_bold_cjk(pm, fonts, 20.0, clr_r.x, clr_r.y, clr_r.w, clr_r.h, "清空", INK);
+    fill_round_rect(pm, clr_r.x, clr_r.y, clr_r.w, clr_r.h, 9.0, Some(SURFACE_KEY), None);
+    draw_centered_bold_cjk(pm, fonts, 19.0, clr_r.x, clr_r.y, clr_r.w, clr_r.h, "清空", INK_SUB);
 
     let calc_line = if st.cfg.monthly_salary > 0.0 {
         let m_days = st.cfg.monthly_work_days();
         let daily = st.cfg.monthly_salary / m_days;
         let per_sec = daily / st.cfg.daily_work_seconds();
-        let per_knock = per_sec * (st.cfg.knock_interval_secs as f64);
         format!(
-            "计薪 {:.2}天/月 · 日薪 ¥{:.2} · 每敲({}秒) +{}元",
+            "计薪 {:.2}天/月 · 日薪 ¥{:.2} · 每秒 ¥{}",
             m_days,
             daily,
-            st.cfg.knock_interval_secs,
-            format_money_delta(per_knock)
+            crate::work_mode::format_money_delta(per_sec)
         )
     } else {
-        "输入月薪后，木鱼将自动计算每次敲击的工资 (+元)".to_string()
+        "输入月薪后，自动计算日薪与实时进账".to_string()
     };
-    let fit_calc = truncate_text(&fonts.cjk_bold, &fonts.bold, 19.0, &calc_line, CONTENT_W - 40.0);
-    draw_bold_cjk(pm, fonts, 19.0, MARGIN + 20.0, 616.0, &fit_calc, INK_SUB);
+    let fit_calc = truncate_text(&fonts.cjk_bold, &fonts.bold, 18.0, &calc_line, CONTENT_W - 40.0);
+    draw_bold_cjk(pm, fonts, 18.0, MARGIN + 20.0, 614.0, &fit_calc, INK_MUTED);
 
     for (i, &(lbl, val)) in SALARY_PRESETS.iter().enumerate() {
         let r = salary_preset_rect(i);
         let active = st.cfg.monthly_salary.round() as u32 == val;
-        fill_round_rect(
-            pm,
-            r.x,
-            r.y,
-            r.w,
-            r.h,
-            8.0,
-            Some(if active { INK } else { PAPER }),
-            if active { None } else { Some((LINE_LIGHT, 1.2)) },
-        );
-        draw_centered_bold_cjk(
-            pm,
-            fonts,
-            18.0,
-            r.x,
-            r.y,
-            r.w,
-            r.h,
-            lbl,
-            if active { PAPER } else { INK },
-        );
+        draw_choice_chip(pm, fonts, r, lbl, active, 18.0);
     }
 
     const KEYPAD_LABELS: [&str; 12] = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "清空", "0", "退格"];
@@ -1610,166 +1499,249 @@ fn render_tab_schedule(pm: &mut Pixmap, fonts: &Fonts, st: &WorkSettingsState) {
             r.y,
             r.w,
             r.h,
-            10.0,
+            12.0,
             Some(if is_fn { SURFACE_KEY } else { PAPER }),
-            if is_fn { None } else { Some((LINE_LIGHT, 1.2)) },
+            None,
         );
         if is_fn {
-            draw_centered_bold_cjk(pm, fonts, 22.0, r.x, r.y, r.w, r.h, lbl, INK);
+            draw_centered_bold_cjk(pm, fonts, 21.0, r.x, r.y, r.w, r.h, lbl, INK_SUB);
         } else {
             draw_centered_bold_num(pm, fonts, 28.0, r.x, r.y, r.w, r.h, lbl, INK);
         }
     }
 }
 
-fn render_tab_pet_and_text(pm: &mut Pixmap, fonts: &Fonts, st: &WorkSettingsState) {
-    fill_round_rect(pm, MARGIN, 166.0, CONTENT_W, 128.0, 14.0, Some(SURFACE), None);
-    draw_bold_cjk(pm, fonts, 22.0, MARGIN + 20.0, 188.0, "桌面宠物", INK);
-    let pets = crate::pets::all_pets();
-    for (i, pet) in pets.iter().enumerate() {
-        let r = pet_choice_rect(i, pets.len());
-        let active = st.cfg.pet_kind.id() == pet.id;
-        fill_round_rect(
-            pm,
-            r.x,
-            r.y,
-            r.w,
-            r.h,
-            9.0,
-            Some(if active { INK } else { PAPER }),
-            if active { None } else { Some((LINE_LIGHT, 1.4)) },
-        );
-        let font_sz = if pets.len() <= 4 { 20.0 } else { 18.0 };
-        let fit_lbl = truncate_text(&fonts.cjk_bold, &fonts.bold, font_sz, &pet.name, r.w - 10.0);
-        draw_centered_bold_cjk(
-            pm,
-            fonts,
-            font_sz,
-            r.x,
-            r.y,
-            r.w,
-            r.h,
-            &fit_lbl,
-            if active { PAPER } else { INK },
-        );
+fn draw_gif_pagination(pm: &mut Pixmap, fonts: &Fonts, page: usize, total_pages: usize) {
+    let pr = gif_pager_rect(false);
+    let nr = gif_pager_rect(true);
+    let prev_ok = page > 0;
+    let next_ok = page + 1 < total_pages;
+    if prev_ok {
+        fill_round_rect(pm, pr.x, pr.y, pr.w, pr.h, 10.0, Some(SURFACE), None);
     }
-
-    draw_bold_cjk(pm, fonts, 22.0, MARGIN + 20.0, 246.0, "敲木鱼间隔", INK);
-    let r_minus = knock_interval_rect(false);
-    let r_plus = knock_interval_rect(true);
-    draw_step_btn(pm, fonts, r_minus, "-");
-    draw_step_btn(pm, fonts, r_plus, "+");
-    let vx = r_minus.x + r_minus.w + 8.0;
-    let vw = r_plus.x - 8.0 - vx;
-    fill_round_rect(pm, vx, 236.0, vw, 44.0, 8.0, Some(PAPER), Some((LINE_LIGHT, 1.4)));
     draw_centered_bold_cjk(
         pm,
         fonts,
-        21.0,
-        vx,
-        236.0,
-        vw,
-        44.0,
-        &format!("{} 秒", st.cfg.knock_interval_secs),
+        17.0,
+        pr.x,
+        pr.y,
+        pr.w,
+        pr.h,
+        "‹ 上一页",
+        if prev_ok { INK } else { INK_DISABLED },
+    );
+    let ptxt = format!("{} / {}", page + 1, total_pages);
+    draw_centered_bold_cjk(
+        pm,
+        fonts,
+        16.0,
+        pr.x + pr.w,
+        pr.y,
+        nr.x - (pr.x + pr.w),
+        pr.h,
+        &ptxt,
+        INK_MUTED,
+    );
+    if next_ok {
+        fill_round_rect(pm, nr.x, nr.y, nr.w, nr.h, 10.0, Some(SURFACE), None);
+    }
+    draw_centered_bold_cjk(
+        pm,
+        fonts,
+        17.0,
+        nr.x,
+        nr.y,
+        nr.w,
+        nr.h,
+        "下一页 ›",
+        if next_ok { INK } else { INK_DISABLED },
+    );
+}
+
+fn render_tab_gif(pm: &mut Pixmap, fonts: &Fonts, st: &WorkSettingsState) {
+    let profile = gif_stage::device_profile();
+    fill_round_rect(pm, MARGIN, 166.0, CONTENT_W, 116.0, 14.0, Some(SURFACE), None);
+    draw_bold_cjk(
+        pm,
+        fonts,
+        22.0,
+        MARGIN + 20.0,
+        centered_text_top(fonts, 22.0, 190.0),
+        "GIF 动图",
         INK,
     );
+    let cap = format!("设备上限 {} fps · {}", profile.max_fps, profile.waveform);
+    let cw = measure_text(&fonts.cjk_bold, &fonts.bold, 14.0, &cap);
+    draw_bold_cjk(
+        pm,
+        fonts,
+        14.0,
+        WIDTH as f32 - MARGIN - 20.0 - cw,
+        centered_text_top(fonts, 14.0, 190.0),
+        &cap,
+        INK_MUTED,
+    );
+    let folder = format!("文件夹：{}", GIF_DIR);
+    let folder_fit = truncate_text(&fonts.cjk_bold, &fonts.bold, 14.0, &folder, CONTENT_W - 40.0);
+    draw_bold_cjk(pm, fonts, 14.0, MARGIN + 20.0, 218.0, &folder_fit, INK_SUB);
+    let hint = "把 .gif 文件通过 USB 放进上述文件夹，点刷新后选择；保存返回生效";
+    let hint_fit = truncate_text(&fonts.cjk_bold, &fonts.bold, 13.0, hint, CONTENT_W - 40.0);
+    draw_bold_cjk(pm, fonts, 13.0, MARGIN + 20.0, 248.0, &hint_fit, INK_MUTED);
 
-    const PER_PAGE: usize = 4;
-    let total = st.cfg.knock_items.len();
-    let total_pages = ((total + PER_PAGE - 1) / PER_PAGE).max(1);
-    let page = st.knock_page.min(total_pages - 1);
-    let start = page * PER_PAGE;
-    let end = (start + PER_PAGE).min(total);
+    let rbtn = gif_refresh_btn_rect();
+    fill_round_rect(pm, rbtn.x, rbtn.y, rbtn.w, rbtn.h, 10.0, Some(INK), None);
+    draw_centered_bold_cjk(pm, fonts, 17.0, rbtn.x, rbtn.y, rbtn.w, rbtn.h, "刷新 GIF 列表", PAPER);
+    let cbtn = gif_clear_btn_rect();
+    fill_round_rect(pm, cbtn.x, cbtn.y, cbtn.w, cbtn.h, 10.0, Some(SURFACE), None);
+    draw_centered_bold_cjk(
+        pm,
+        fonts,
+        17.0,
+        cbtn.x,
+        cbtn.y,
+        cbtn.w,
+        cbtn.h,
+        "清除选择",
+        if st.cfg.gif_path.is_empty() { INK_DISABLED } else { INK_SUB },
+    );
+    let right_txt = if !st.status_msg.is_empty() {
+        st.status_msg.clone()
+    } else if st.cfg.gif_path.is_empty() {
+        "未选择 GIF".to_string()
+    } else {
+        format!("当前：{}", st.cfg.gif_path)
+    };
+    let right_x = cbtn.x + cbtn.w + 16.0;
+    let max_rw = WIDTH as f32 - MARGIN - right_x;
+    let right_fit = truncate_text(&fonts.cjk_bold, &fonts.bold, 15.0, &right_txt, max_rw);
+    let rw = measure_text(&fonts.cjk_bold, &fonts.bold, 15.0, &right_fit);
+    draw_bold_cjk(
+        pm,
+        fonts,
+        15.0,
+        WIDTH as f32 - MARGIN - rw,
+        centered_text_top(fonts, 15.0, rbtn.y + rbtn.h * 0.5),
+        &right_fit,
+        INK_MUTED,
+    );
 
-    for (row_i, idx) in (start..end).enumerate() {
-        let item = &st.cfg.knock_items[idx];
-        let rr = knock_row_rect(row_i);
-        fill_round_rect(pm, rr.x, rr.y, rr.w, rr.h, 10.0, Some(SURFACE), None);
-
-        let tr = knock_toggle_rect(row_i);
-        fill_round_rect(
-            pm,
-            tr.x + 6.0,
-            tr.y + 6.0,
-            tr.w - 12.0,
-            tr.h - 12.0,
-            8.0,
-            Some(if item.enabled { INK } else { PAPER }),
-            if item.enabled { None } else { Some((LINE_LIGHT, 1.4)) },
-        );
-        let tag = format!("{} {}", if item.enabled { "✓" } else { "○" }, item.label);
-        let fit_tag = truncate_text(&fonts.cjk_bold, &fonts.bold, 20.0, &tag, tr.w - 22.0);
+    let total = st.gif_files.len();
+    if total == 0 {
+        fill_round_rect(pm, MARGIN, 352.0, CONTENT_W, 200.0, 14.0, Some(SURFACE), None);
+        draw_centered_bold_cjk(pm, fonts, 20.0, MARGIN, 404.0, CONTENT_W, 30.0, "还没有 GIF 文件", INK_SUB);
         draw_centered_bold_cjk(
             pm,
             fonts,
-            20.0,
-            tr.x + 6.0,
-            tr.y + 6.0,
-            tr.w - 12.0,
-            tr.h - 12.0,
-            &fit_tag,
-            if item.enabled { PAPER } else { INK_SUB },
+            15.0,
+            MARGIN,
+            440.0,
+            CONTENT_W,
+            24.0,
+            "把 .gif 放进上面的文件夹",
+            INK_MUTED,
         );
-
-        if idx >= 5 {
-            let dr = knock_del_btn_rect(row_i);
-            fill_round_rect(pm, dr.x, dr.y, dr.w, dr.h, 7.0, Some(SURFACE_KEY), None);
-            draw_centered_bold_cjk(pm, fonts, 17.0, dr.x, dr.y, dr.w, dr.h, "删", INK);
-        }
-
-        if item.is_salary {
-            let info = if st.cfg.monthly_salary > 0.0 {
-                let per_s =
-                    (st.cfg.monthly_salary / st.cfg.monthly_work_days()) / st.cfg.daily_work_seconds();
-                format!(
-                    "按月薪自动计算 (+{}元)",
-                    format_money_delta(per_s * st.cfg.knock_interval_secs as f64)
-                )
+        draw_centered_bold_cjk(
+            pm,
+            fonts,
+            15.0,
+            MARGIN,
+            468.0,
+            CONTENT_W,
+            24.0,
+            "然后点「刷新 GIF 列表」",
+            INK_MUTED,
+        );
+    } else {
+        let total_pages = ((total + GIF_PER_PAGE - 1) / GIF_PER_PAGE).max(1);
+        let page = st.gif_page.min(total_pages - 1);
+        let start = page * GIF_PER_PAGE;
+        let end = (start + GIF_PER_PAGE).min(total);
+        for (row_i, idx) in (start..end).enumerate() {
+            let info = &st.gif_files[idx];
+            let rr = gif_row_rect(row_i);
+            let selected = !st.cfg.gif_path.is_empty() && st.cfg.gif_path == info.name;
+            if selected {
+                fill_round_rect(pm, rr.x, rr.y, rr.w, rr.h, 14.0, Some(INK), None);
             } else {
-                "自动计算 (请先在「上班与薪资」设月薪)".to_string()
-            };
-            let fit_info = truncate_text(&fonts.cjk_bold, &fonts.bold, 18.0, &info, rr.w - 268.0);
-            draw_bold_cjk(pm, fonts, 18.0, rr.x + 256.0, rr.y + 13.0, &fit_info, INK_SUB);
-        } else {
-            let labels = ["-10", "-1", "+1", "+10"];
-            for (bi, lbl) in labels.iter().enumerate() {
-                draw_step_btn(pm, fonts, knock_amt_btn_rect(row_i, bi), lbl);
+                fill_round_rect(pm, rr.x, rr.y, rr.w, rr.h, 14.0, Some(SURFACE), None);
             }
-            let r_m1 = knock_amt_btn_rect(row_i, 1);
-            let r_p1 = knock_amt_btn_rect(row_i, 2);
-            let vx = r_m1.x + r_m1.w + 6.0;
-            let vw = r_p1.x - 6.0 - vx;
-            fill_round_rect(pm, vx, rr.y + 3.0, vw, rr.h - 6.0, 8.0, Some(PAPER), Some((INK, 1.8)));
-            let amt_str = format!("+{}", format_amount_compact(item.amount));
-            draw_centered_bold_num(pm, fonts, 21.0, vx, rr.y + 3.0, vw, rr.h - 6.0, &amt_str, INK);
+            let icon_x = rr.x + 16.0;
+            let icon_y = rr.y + 19.0;
+            fill_round_rect(pm, icon_x, icon_y, 44.0, 34.0, 8.0, Some(PAPER), None);
+            draw_centered_bold_cjk(pm, fonts, 12.0, icon_x, icon_y, 44.0, 34.0, "GIF", INK);
+            let text_x = rr.x + 76.0;
+            let right_reserved = 96.0;
+            let name = truncate_text(
+                &fonts.cjk_bold,
+                &fonts.bold,
+                19.0,
+                &info.name,
+                rr.w - (text_x - rr.x) - right_reserved,
+            );
+            draw_bold_cjk(
+                pm,
+                fonts,
+                19.0,
+                text_x,
+                centered_text_top(fonts, 19.0, rr.y + 26.0),
+                &name,
+                if selected { PAPER } else { INK },
+            );
+            let size_txt = if info.size_bytes >= 1024 * 1024 {
+                format!("{:.2} MB", info.size_bytes as f64 / 1048576.0)
+            } else {
+                format!("{:.0} KB", info.size_bytes as f64 / 1024.0)
+            };
+            draw_bold_cjk(
+                pm,
+                fonts,
+                13.0,
+                text_x,
+                centered_text_top(fonts, 13.0, rr.y + 51.0),
+                &size_txt,
+                if selected { 208 } else { INK_MUTED },
+            );
+            let action = if selected { "使用中" } else { "选择 ›" };
+            let aw = measure_text(&fonts.cjk_bold, &fonts.bold, 15.0, action);
+            draw_bold_cjk(
+                pm,
+                fonts,
+                15.0,
+                rr.x + rr.w - 20.0 - aw,
+                centered_text_top(fonts, 15.0, rr.y + rr.h * 0.5),
+                action,
+                if selected { PAPER } else { INK_MUTED },
+            );
+        }
+        if total_pages > 1 {
+            draw_gif_pagination(pm, fonts, page, total_pages);
         }
     }
-
-    if total_pages > 1 {
-        draw_list_pagination(pm, fonts, page, total_pages);
-    } else if !st.status_msg.is_empty() {
-        draw_bold_cjk(pm, fonts, 18.0, MARGIN + 16.0, 532.0, &st.status_msg, INK_SUB);
-    }
-
-    for (i, &phrase) in QUICK_KNOCK_PHRASES.iter().enumerate() {
-        let r = quick_knock_rect(i);
-        fill_round_rect(pm, r.x, r.y, r.w, r.h, 8.0, Some(SURFACE), Some((LINE_LIGHT, 1.2)));
-        draw_centered_bold_cjk(pm, fonts, 19.0, r.x, r.y, r.w, r.h, &format!("+{}", phrase), INK);
-    }
-
-    draw_custom_input_bar(
+    draw_phone_link_btn(pm, fonts, "手机扫码上传 GIF / 选择文件");
+    draw_centered_bold_cjk(
         pm,
         fonts,
-        &st.custom_knock_input,
-        "输入自定义文案 (英文/数字) 或点上方词条",
+        13.0,
+        MARGIN,
+        898.0,
+        CONTENT_W,
+        22.0,
+        "选择后点右上角「保存返回」生效 · 帧率自动按设备局刷上限优化",
+        INK_DISABLED,
     );
-    draw_qwerty_keyboard(pm, fonts, "添加文案");
 }
 
 fn render_tab_reminders(pm: &mut Pixmap, fonts: &Fonts, st: &WorkSettingsState) {
-    // Top Card: Frequency + Preview + 2.0 Reminder Style / Stealth / MustConfirm toggles
     fill_round_rect(pm, MARGIN, 166.0, CONTENT_W, 114.0, 14.0, Some(SURFACE), None);
-    draw_bold_cjk(pm, fonts, 21.0, MARGIN + 16.0, 186.0, "提醒频率", INK);
+    draw_bold_cjk(
+        pm,
+        fonts,
+        20.0,
+        MARGIN + 16.0,
+        centered_text_top(fonts, 20.0, 198.0),
+        "提醒频率",
+        INK,
+    );
 
     let r_minus = rem_interval_rect(false);
     let r_plus = rem_interval_rect(true);
@@ -1777,7 +1749,7 @@ fn render_tab_reminders(pm: &mut Pixmap, fonts: &Fonts, st: &WorkSettingsState) 
     draw_step_btn(pm, fonts, r_plus, "+");
     let vx = r_minus.x + r_minus.w + 6.0;
     let vw = r_plus.x - 6.0 - vx;
-    fill_round_rect(pm, vx, 178.0, vw, 40.0, 8.0, Some(PAPER), Some((LINE_LIGHT, 1.4)));
+    fill_round_rect(pm, vx, 178.0, vw, 40.0, 9.0, Some(PAPER), Some((LINE_LIGHT, 1.0)));
     draw_centered_bold_cjk(
         pm,
         fonts,
@@ -1792,7 +1764,7 @@ fn render_tab_reminders(pm: &mut Pixmap, fonts: &Fonts, st: &WorkSettingsState) 
 
     let pbtn = rem_preview_rect();
     fill_round_rect(pm, pbtn.x, pbtn.y, pbtn.w, pbtn.h, 10.0, Some(INK), None);
-    draw_centered_bold_cjk(pm, fonts, 18.0, pbtn.x, pbtn.y, pbtn.w, pbtn.h, "回时钟测试一条", PAPER);
+    draw_centered_bold_cjk(pm, fonts, 17.0, pbtn.x, pbtn.y, pbtn.w, pbtn.h, "回时钟测试一条", PAPER);
 
     let style_lbl = if st.cfg.reminder_style == ReminderStyle::Fullscreen {
         "样式: 全屏反白强提醒"
@@ -1816,30 +1788,9 @@ fn render_tab_reminders(pm: &mut Pixmap, fonts: &Fonts, st: &WorkSettingsState) 
     ];
     for (i, &(lbl, active)) in opts.iter().enumerate() {
         let r = rem_opt_rect(i);
-        fill_round_rect(
-            pm,
-            r.x,
-            r.y,
-            r.w,
-            r.h,
-            9.0,
-            Some(if active { INK } else { PAPER }),
-            if active { None } else { Some((LINE_LIGHT, 1.4)) },
-        );
-        draw_centered_bold_cjk(
-            pm,
-            fonts,
-            17.0,
-            r.x,
-            r.y,
-            r.w,
-            r.h,
-            lbl,
-            if active { PAPER } else { INK },
-        );
+        draw_choice_chip(pm, fonts, r, lbl, active, 16.0);
     }
 
-    // Reminder list (4 per page)
     const PER_PAGE: usize = 4;
     let total = st.cfg.reminders.len();
     let total_pages = ((total + PER_PAGE - 1) / PER_PAGE).max(1);
@@ -1850,63 +1801,119 @@ fn render_tab_reminders(pm: &mut Pixmap, fonts: &Fonts, st: &WorkSettingsState) 
     for (row_i, idx) in (start..end).enumerate() {
         let item = &st.cfg.reminders[idx];
         let rr = rem_row_rect(row_i);
-        fill_round_rect(pm, rr.x, rr.y, rr.w, rr.h, 10.0, Some(SURFACE), None);
+        let cy = rr.y + rr.h * 0.5;
+        fill_round_rect(pm, rr.x, rr.y, rr.w, rr.h, 12.0, Some(SURFACE), None);
 
-        let badge_w = 108.0;
-        fill_round_rect(
-            pm,
-            rr.x + 7.0,
-            rr.y + 7.0,
-            badge_w,
-            rr.h - 14.0,
-            8.0,
-            Some(if item.enabled { INK } else { PAPER }),
-            if item.enabled { None } else { Some((LINE_LIGHT, 1.4)) },
-        );
-        draw_centered_bold_cjk(
+        let sw_x = rr.x + 14.0;
+        draw_switch(pm, sw_x, cy - 13.0, 46.0, 26.0, item.enabled);
+
+        let is_custom = matches!(item.kind, ReminderKind::Custom);
+        let label_x = rr.x + 72.0;
+        let text_max = if is_custom {
+            rr.x + rr.w - 78.0 - label_x
+        } else {
+            rr.x + rr.w - 16.0 - label_x
+        };
+        let label_fit = truncate_text(&fonts.cjk_bold, &fonts.bold, 19.0, &item.label, text_max);
+        let lw = measure_text(&fonts.cjk_bold, &fonts.bold, 19.0, &label_fit);
+        draw_bold_cjk(
             pm,
             fonts,
-            18.0,
-            rr.x + 7.0,
-            rr.y + 7.0,
-            badge_w,
-            rr.h - 14.0,
-            if item.enabled { "✓ 已启用" } else { "已关闭" },
-            if item.enabled { PAPER } else { INK_SUB },
+            19.0,
+            label_x,
+            centered_text_top(fonts, 19.0, cy),
+            &label_fit,
+            if item.enabled { INK } else { INK_MUTED },
         );
-
-        let is_custom = matches!(item.kind, ReminderKind::Custom) && idx >= 5;
-        let text_max = if is_custom { rr.w - 208.0 } else { rr.w - 138.0 };
-        let title_str = format!("{} · {}", item.label, item.text);
-        let fit = truncate_text(&fonts.cjk_bold, &fonts.bold, 19.0, &title_str, text_max);
-        draw_bold_cjk(pm, fonts, 19.0, rr.x + 128.0, rr.y + 14.0, &fit, INK);
+        let sep_x = label_x + lw + 8.0;
+        let text_max2 = label_x + text_max - sep_x - 14.0;
+        if text_max2 > 24.0 {
+            draw_bold_cjk(
+                pm,
+                fonts,
+                16.0,
+                sep_x,
+                centered_text_top(fonts, 16.0, cy),
+                "·",
+                INK_DISABLED,
+            );
+            let text_fit = truncate_text(&fonts.cjk_bold, &fonts.bold, 15.0, &item.text, text_max2);
+            draw_bold_cjk(
+                pm,
+                fonts,
+                15.0,
+                sep_x + 14.0,
+                centered_text_top(fonts, 15.0, cy),
+                &text_fit,
+                INK_MUTED,
+            );
+        }
 
         if is_custom {
             let dr = rem_del_rect(row_i);
-            fill_round_rect(pm, dr.x, dr.y, dr.w, dr.h, 7.0, Some(SURFACE_KEY), None);
-            draw_centered_bold_cjk(pm, fonts, 17.0, dr.x, dr.y, dr.w, dr.h, "删除", INK);
+            fill_round_rect(pm, dr.x, dr.y, dr.w, dr.h, 8.0, Some(PAPER), Some((LINE_LIGHT, 1.0)));
+            draw_centered_bold_cjk(pm, fonts, 16.0, dr.x, dr.y, dr.w, dr.h, "删除", INK_SUB);
         }
     }
 
     if total_pages > 1 {
         draw_list_pagination(pm, fonts, page, total_pages);
     } else if !st.status_msg.is_empty() {
-        draw_bold_cjk(pm, fonts, 18.0, MARGIN + 16.0, 532.0, &st.status_msg, INK_SUB);
+        draw_bold_cjk(pm, fonts, 17.0, MARGIN + 16.0, 533.0, &st.status_msg, INK_MUTED);
     }
 
     for (i, &phrase) in QUICK_REM_PHRASES.iter().enumerate() {
         let r = quick_rem_rect(i);
-        fill_round_rect(pm, r.x, r.y, r.w, r.h, 8.0, Some(SURFACE), Some((LINE_LIGHT, 1.2)));
-        draw_centered_bold_cjk(pm, fonts, 19.0, r.x, r.y, r.w, r.h, &format!("+{}", phrase), INK);
+        fill_round_rect(pm, r.x, r.y, r.w, r.h, 10.0, Some(SURFACE), None);
+        draw_centered_bold_cjk(pm, fonts, 18.0, r.x, r.y, r.w, r.h, &format!("+{}", phrase), INK);
     }
 
-    draw_custom_input_bar(
+    fill_round_rect(pm, MARGIN, 630.0, CONTENT_W, 144.0, 14.0, Some(SURFACE), None);
+    draw_centered_bold_cjk(
         pm,
         fonts,
-        &st.custom_rem_input,
-        "输入自定义提醒 (英文/数字) 或点上方词条",
+        18.0,
+        MARGIN,
+        646.0,
+        CONTENT_W,
+        28.0,
+        "用手机输入中文自定义提醒",
+        INK_SUB,
     );
-    draw_qwerty_keyboard(pm, fonts, "添加提醒");
+    draw_centered_bold_cjk(
+        pm,
+        fonts,
+        14.0,
+        MARGIN,
+        682.0,
+        CONTENT_W,
+        24.0,
+        "已移除设备上的英文键盘：扫码后在手机填写中文标题与说明",
+        INK_MUTED,
+    );
+    draw_centered_bold_cjk(
+        pm,
+        fonts,
+        14.0,
+        MARGIN,
+        708.0,
+        CONTENT_W,
+        24.0,
+        "添加后会自动出现在上方列表，可单独开关或删除",
+        INK_MUTED,
+    );
+    draw_centered_bold_cjk(
+        pm,
+        fonts,
+        13.0,
+        MARGIN,
+        738.0,
+        CONTENT_W,
+        22.0,
+        "上方快捷词条仍可直接点选，作为自定义提醒加入",
+        INK_DISABLED,
+    );
+    draw_phone_link_btn(pm, fonts, "手机扫码输入自定义提醒");
 }
 
 fn draw_list_pagination(pm: &mut Pixmap, fonts: &Fonts, page: usize, total_pages: usize) {
@@ -1915,12 +1922,12 @@ fn draw_list_pagination(pm: &mut Pixmap, fonts: &Fonts, page: usize, total_pages
     let prev_ok = page > 0;
     let next_ok = page + 1 < total_pages;
     if prev_ok {
-        fill_round_rect(pm, pr.x, pr.y, pr.w, pr.h, 8.0, Some(SURFACE), None);
+        fill_round_rect(pm, pr.x, pr.y, pr.w, pr.h, 10.0, Some(SURFACE), None);
     }
     draw_centered_bold_cjk(
         pm,
         fonts,
-        19.0,
+        18.0,
         pr.x,
         pr.y,
         pr.w,
@@ -1929,26 +1936,26 @@ fn draw_list_pagination(pm: &mut Pixmap, fonts: &Fonts, page: usize, total_pages
         if prev_ok { INK } else { INK_DISABLED },
     );
 
-    let ptxt = format!("第 {} / {} 页", page + 1, total_pages);
+    let ptxt = format!("{} / {}", page + 1, total_pages);
     draw_centered_bold_cjk(
         pm,
         fonts,
-        19.0,
+        17.0,
         pr.x + pr.w,
         pr.y,
         nr.x - (pr.x + pr.w),
         pr.h,
         &ptxt,
-        INK_SUB,
+        INK_MUTED,
     );
 
     if next_ok {
-        fill_round_rect(pm, nr.x, nr.y, nr.w, nr.h, 8.0, Some(SURFACE), None);
+        fill_round_rect(pm, nr.x, nr.y, nr.w, nr.h, 10.0, Some(SURFACE), None);
     }
     draw_centered_bold_cjk(
         pm,
         fonts,
-        19.0,
+        18.0,
         nr.x,
         nr.y,
         nr.w,
@@ -1958,18 +1965,128 @@ fn draw_list_pagination(pm: &mut Pixmap, fonts: &Fonts, page: usize, total_pages
     );
 }
 
-fn draw_custom_input_bar(pm: &mut Pixmap, fonts: &Fonts, input: &str, placeholder: &str) {
-    let y = 626.0f32;
-    let h = 54.0f32;
-    fill_round_rect(pm, MARGIN, y, CONTENT_W, h, 10.0, Some(PAPER), Some((INK, 1.8)));
-    if input.is_empty() {
-        draw_bold_cjk(pm, fonts, 20.0, MARGIN + 16.0, y + 15.0, placeholder, INK_DISABLED);
-    } else {
-        draw_bold_num(pm, fonts, 24.0, MARGIN + 16.0, y + 12.0, input, INK);
-        let cr = custom_input_clear_rect();
-        fill_round_rect(pm, cr.x, cr.y, cr.w, cr.h, 8.0, Some(SURFACE), None);
-        draw_centered_bold_cjk(pm, fonts, 18.0, cr.x, cr.y, cr.w, cr.h, "清空", INK_SUB);
+fn draw_phone_link_btn(pm: &mut Pixmap, fonts: &Fonts, label: &str) {
+    let r = phone_link_btn_rect();
+    fill_round_rect(pm, r.x, r.y, r.w, r.h, 10.0, Some(INK), None);
+    draw_centered_bold_cjk(pm, fonts, 16.0, r.x, r.y, r.w, r.h, label, PAPER);
+}
+
+fn draw_qr_code(pm: &mut Pixmap, data: &str, x: f32, y: f32, size: f32) {
+    let Ok(code) = QrCode::new(data.as_bytes()) else {
+        return;
+    };
+    let width = code.width();
+    let colors = code.to_colors();
+    let quiet = 2usize;
+    let total = width + quiet * 2;
+    let module = (size / total as f32).floor().max(1.0);
+    let draw_size = module * total as f32;
+    let ox = (x + (size - draw_size) * 0.5).round();
+    let oy = (y + (size - draw_size) * 0.5).round();
+    fill_rect(pm, ox, oy, draw_size, draw_size, PAPER);
+    for row in 0..width {
+        for col in 0..width {
+            if colors[row * width + col] == QrColor::Dark {
+                let px = ox + (col + quiet) as f32 * module;
+                let py = oy + (row + quiet) as f32 * module;
+                fill_rect(pm, px, py, module, module, INK);
+            }
+        }
     }
+}
+
+fn render_tab_phone(pm: &mut Pixmap, fonts: &Fonts, st: &WorkSettingsState) {
+    let url = phone_server::base_url();
+    draw_centered_bold_cjk(
+        pm,
+        fonts,
+        21.0,
+        MARGIN,
+        172.0,
+        CONTENT_W,
+        28.0,
+        "手机扫码，上传 GIF / 输入中文提醒",
+        INK_SUB,
+    );
+    let qr_size = 264.0f32;
+    let qr_x = (WIDTH as f32 - qr_size) * 0.5;
+    let qr_y = 210.0f32;
+    draw_qr_code(pm, &url, qr_x, qr_y, qr_size);
+
+    draw_centered_bold_cjk(pm, fonts, 21.0, MARGIN, 486.0, CONTENT_W, 30.0, &url, INK);
+
+    let status = phone_server::status_text();
+    let status_line = truncate_text(
+        &fonts.cjk_bold,
+        &fonts.bold,
+        16.0,
+        &format!("状态：{}", status),
+        CONTENT_W - 20.0,
+    );
+    draw_centered_bold_cjk(
+        pm,
+        fonts,
+        16.0,
+        MARGIN,
+        526.0,
+        CONTENT_W,
+        24.0,
+        &status_line,
+        INK_MUTED,
+    );
+
+    let lines = [
+        "1. 手机连接同一个 Wi-Fi，扫码打开上传页面",
+        "2. 上传 GIF 会自动设为当前动图；输入中文标题和说明即可添加提醒",
+        "3. 完成后回到这里，点右上角「保存返回」查看",
+    ];
+    for (i, line) in lines.iter().enumerate() {
+        draw_centered_bold_cjk(
+            pm,
+            fonts,
+            15.0,
+            MARGIN,
+            580.0 + (i as f32) * 30.0,
+            CONTENT_W,
+            24.0,
+            line,
+            INK_MUTED,
+        );
+    }
+    let path_line = truncate_text(
+        &fonts.cjk_bold,
+        &fonts.bold,
+        13.0,
+        &format!("GIF 保存目录：{}", GIF_DIR),
+        CONTENT_W - 30.0,
+    );
+    draw_centered_bold_cjk(
+        pm,
+        fonts,
+        13.0,
+        MARGIN,
+        694.0,
+        CONTENT_W,
+        22.0,
+        &path_line,
+        INK_DISABLED,
+    );
+    let count_line = format!(
+        "已发现 {} 个 GIF · 当前共 {} 条提醒",
+        st.gif_files.len(),
+        st.cfg.reminders.len()
+    );
+    draw_centered_bold_cjk(
+        pm,
+        fonts,
+        14.0,
+        MARGIN,
+        730.0,
+        CONTENT_W,
+        24.0,
+        &count_line,
+        INK_MUTED,
+    );
 }
 
 pub fn hit_test_work_settings(sx: u32, sy: u32, st: &WorkSettingsState) -> Option<WorkSettingsHit> {
@@ -1980,9 +2097,14 @@ pub fn hit_test_work_settings(sx: u32, sy: u32, st: &WorkSettingsState) -> Optio
         return Some(WorkSettingsHit::SaveAndExit);
     }
 
-    for (i, tab) in [SettingsTab::Schedule, SettingsTab::PetAndText, SettingsTab::Reminders]
-        .iter()
-        .enumerate()
+    for (i, tab) in [
+        SettingsTab::Schedule,
+        SettingsTab::Gif,
+        SettingsTab::Reminders,
+        SettingsTab::Phone,
+    ]
+    .iter()
+    .enumerate()
     {
         if seg_tab_rect(i).contains(x, y) {
             return Some(WorkSettingsHit::SwitchTab(*tab));
@@ -2036,69 +2158,35 @@ pub fn hit_test_work_settings(sx: u32, sy: u32, st: &WorkSettingsState) -> Optio
                 }
             }
         }
-        SettingsTab::PetAndText => {
-            let pets = crate::pets::all_pets();
-            for (i, pet) in pets.iter().enumerate() {
-                if pet_choice_rect(i, pets.len()).contains(x, y) {
-                    return Some(WorkSettingsHit::SelectPet(PetKind::new(pet.id.clone())));
-                }
+        SettingsTab::Gif => {
+            if gif_refresh_btn_rect().contains(x, y) {
+                return Some(WorkSettingsHit::GifRefresh);
             }
-            if knock_interval_rect(false).contains(x, y) {
-                return Some(WorkSettingsHit::AdjustKnockInterval(-1));
+            if gif_clear_btn_rect().contains(x, y) {
+                return Some(WorkSettingsHit::GifClear);
             }
-            if knock_interval_rect(true).contains(x, y) {
-                return Some(WorkSettingsHit::AdjustKnockInterval(1));
+            if phone_link_btn_rect().contains(x, y) {
+                return Some(WorkSettingsHit::SwitchTab(SettingsTab::Phone));
             }
-
-            const PER_PAGE: usize = 4;
-            let total = st.cfg.knock_items.len();
-            let total_pages = ((total + PER_PAGE - 1) / PER_PAGE).max(1);
-            let page = st.knock_page.min(total_pages - 1);
-            let start = page * PER_PAGE;
-            let count = (total - start).min(PER_PAGE);
-
-            for row_i in 0..count {
-                let idx = start + row_i;
-                if knock_toggle_rect(row_i).contains(x, y) {
-                    return Some(WorkSettingsHit::ToggleKnockItem(idx));
-                }
-                if idx >= 5 && knock_del_btn_rect(row_i).contains(x, y) {
-                    return Some(WorkSettingsHit::DeleteKnockItem(idx));
-                }
-                if !st.cfg.knock_items[idx].is_salary {
-                    let deltas = [-10, -1, 1, 10];
-                    for (bi, &d) in deltas.iter().enumerate() {
-                        if knock_amt_btn_rect(row_i, bi).contains(x, y) {
-                            return Some(WorkSettingsHit::AdjustKnockAmount(idx, d));
-                        }
+            let total = st.gif_files.len();
+            if total > 0 {
+                let total_pages = ((total + GIF_PER_PAGE - 1) / GIF_PER_PAGE).max(1);
+                let page = st.gif_page.min(total_pages - 1);
+                let start = page * GIF_PER_PAGE;
+                let end = (start + GIF_PER_PAGE).min(total);
+                for (row_i, idx) in (start..end).enumerate() {
+                    if gif_row_rect(row_i).contains(x, y) {
+                        return Some(WorkSettingsHit::SelectGif(idx));
                     }
                 }
-            }
-
-            if total_pages > 1 {
-                if page > 0 && list_page_rect(false).contains(x, y) {
-                    return Some(WorkSettingsHit::KnockPrevPage);
+                if total_pages > 1 {
+                    if page > 0 && gif_pager_rect(false).contains(x, y) {
+                        return Some(WorkSettingsHit::GifPrevPage);
+                    }
+                    if page + 1 < total_pages && gif_pager_rect(true).contains(x, y) {
+                        return Some(WorkSettingsHit::GifNextPage);
+                    }
                 }
-                if page + 1 < total_pages && list_page_rect(true).contains(x, y) {
-                    return Some(WorkSettingsHit::KnockNextPage);
-                }
-            }
-
-            for i in 0..QUICK_KNOCK_PHRASES.len() {
-                if quick_knock_rect(i).contains(x, y) {
-                    return Some(WorkSettingsHit::QuickKnockPhrase(i));
-                }
-            }
-            if !st.custom_knock_input.is_empty() && custom_input_clear_rect().contains(x, y) {
-                return Some(WorkSettingsHit::ClearCustomInput);
-            }
-            if let Some(act) = hit_test_qwerty(x, y) {
-                return Some(match act {
-                    QwertyAction::Char(c) => WorkSettingsHit::KeyChar(c),
-                    QwertyAction::Backspace => WorkSettingsHit::KeyBackspace,
-                    QwertyAction::Clear => WorkSettingsHit::ClearCustomInput,
-                    QwertyAction::Submit => WorkSettingsHit::SubmitCustom,
-                });
             }
         }
         SettingsTab::Reminders => {
@@ -2130,7 +2218,7 @@ pub fn hit_test_work_settings(sx: u32, sy: u32, st: &WorkSettingsState) -> Optio
 
             for row_i in 0..count {
                 let idx = start + row_i;
-                let is_custom = matches!(st.cfg.reminders[idx].kind, ReminderKind::Custom) && idx >= 5;
+                let is_custom = matches!(st.cfg.reminders[idx].kind, ReminderKind::Custom);
                 if is_custom && rem_del_rect(row_i).contains(x, y) {
                     return Some(WorkSettingsHit::DeleteReminder(idx));
                 }
@@ -2153,18 +2241,11 @@ pub fn hit_test_work_settings(sx: u32, sy: u32, st: &WorkSettingsState) -> Optio
                     return Some(WorkSettingsHit::QuickRemPhrase(i));
                 }
             }
-            if !st.custom_rem_input.is_empty() && custom_input_clear_rect().contains(x, y) {
-                return Some(WorkSettingsHit::ClearCustomInput);
-            }
-            if let Some(act) = hit_test_qwerty(x, y) {
-                return Some(match act {
-                    QwertyAction::Char(c) => WorkSettingsHit::KeyChar(c),
-                    QwertyAction::Backspace => WorkSettingsHit::KeyBackspace,
-                    QwertyAction::Clear => WorkSettingsHit::ClearCustomInput,
-                    QwertyAction::Submit => WorkSettingsHit::SubmitCustom,
-                });
+            if phone_link_btn_rect().contains(x, y) {
+                return Some(WorkSettingsHit::SwitchTab(SettingsTab::Phone));
             }
         }
+        SettingsTab::Phone => {}
     }
 
     None
@@ -2241,111 +2322,28 @@ pub fn apply_work_settings_hit(st: &mut WorkSettingsState, hit: WorkSettingsHit)
             st.salary_input.clear();
             st.sync_salary_from_input();
         }
-        WorkSettingsHit::SelectPet(kind) => {
-            st.cfg.pet_kind = kind;
+        WorkSettingsHit::GifRefresh => {
+            st.refresh_gif_files();
         }
-        WorkSettingsHit::AdjustKnockInterval(dir) => {
-            st.cfg.knock_interval_secs = step_choice(st.cfg.knock_interval_secs, &KNOCK_STEPS, dir);
+        WorkSettingsHit::GifClear => {
+            st.cfg.gif_path.clear();
+            st.status_msg = "已清除 GIF 选择".to_string();
         }
-        WorkSettingsHit::ToggleKnockItem(idx) => {
-            if let Some(it) = st.cfg.knock_items.get_mut(idx) {
-                it.enabled = !it.enabled;
-            }
-        }
-        WorkSettingsHit::AdjustKnockAmount(idx, delta) => {
-            if let Some(it) = st.cfg.knock_items.get_mut(idx) {
-                let next = (it.amount + delta as f64).clamp(1.0, 9999.0);
-                it.amount = next;
+        WorkSettingsHit::SelectGif(idx) => {
+            if let Some(info) = st.gif_files.get(idx).cloned() {
+                st.cfg.gif_path = info.name.clone();
+                st.status_msg = format!("已选择 {}", info.name);
             }
         }
-        WorkSettingsHit::DeleteKnockItem(idx) => {
-            if idx >= 5 && idx < st.cfg.knock_items.len() {
-                st.cfg.knock_items.remove(idx);
-                let total_pages = ((st.cfg.knock_items.len() + 3) / 4).max(1);
-                if st.knock_page >= total_pages {
-                    st.knock_page = total_pages - 1;
-                }
+        WorkSettingsHit::GifPrevPage => {
+            st.gif_page = st.gif_page.saturating_sub(1);
+        }
+        WorkSettingsHit::GifNextPage => {
+            let total_pages = ((st.gif_files.len() + GIF_PER_PAGE - 1) / GIF_PER_PAGE).max(1);
+            if st.gif_page + 1 < total_pages {
+                st.gif_page += 1;
             }
         }
-        WorkSettingsHit::KnockPrevPage => {
-            st.knock_page = st.knock_page.saturating_sub(1);
-        }
-        WorkSettingsHit::KnockNextPage => {
-            let total_pages = ((st.cfg.knock_items.len() + 3) / 4).max(1);
-            if st.knock_page + 1 < total_pages {
-                st.knock_page += 1;
-            }
-        }
-        WorkSettingsHit::QuickKnockPhrase(i) => {
-            if let Some(&phrase) = QUICK_KNOCK_PHRASES.get(i) {
-                add_or_enable_knock(&mut st.cfg, phrase);
-                st.knock_page = ((st.cfg.knock_items.len() + 3) / 4).saturating_sub(1);
-                st.status_msg = format!("已添加/启用「{}」", phrase);
-            }
-        }
-        WorkSettingsHit::ClearCustomInput => match st.tab {
-            SettingsTab::PetAndText => st.custom_knock_input.clear(),
-            SettingsTab::Reminders => st.custom_rem_input.clear(),
-            _ => {}
-        },
-        WorkSettingsHit::KeyChar(ch) => match st.tab {
-            SettingsTab::PetAndText => {
-                if st.custom_knock_input.len() < 16 {
-                    let c = if st.custom_knock_input.is_empty() || st.custom_knock_input.ends_with(' ') {
-                        ch.to_ascii_uppercase()
-                    } else {
-                        ch.to_ascii_lowercase()
-                    };
-                    st.custom_knock_input.push(c);
-                }
-            }
-            SettingsTab::Reminders => {
-                if st.custom_rem_input.len() < 24 {
-                    let c = if st.custom_rem_input.is_empty() || st.custom_rem_input.ends_with(' ') {
-                        ch.to_ascii_uppercase()
-                    } else {
-                        ch.to_ascii_lowercase()
-                    };
-                    st.custom_rem_input.push(c);
-                }
-            }
-            _ => {}
-        },
-        WorkSettingsHit::KeyBackspace => match st.tab {
-            SettingsTab::PetAndText => {
-                st.custom_knock_input.pop();
-            }
-            SettingsTab::Reminders => {
-                st.custom_rem_input.pop();
-            }
-            _ => {}
-        },
-        WorkSettingsHit::SubmitCustom => match st.tab {
-            SettingsTab::PetAndText => {
-                let txt = st.custom_knock_input.trim().to_string();
-                if !txt.is_empty() {
-                    add_or_enable_knock(&mut st.cfg, &txt);
-                    st.custom_knock_input.clear();
-                    st.knock_page = ((st.cfg.knock_items.len() + 3) / 4).saturating_sub(1);
-                    st.status_msg = format!("已添加文案「{}」", txt);
-                }
-            }
-            SettingsTab::Reminders => {
-                let txt = st.custom_rem_input.trim().to_string();
-                if !txt.is_empty() {
-                    st.cfg.reminders.push(ReminderItem {
-                        kind: ReminderKind::Custom,
-                        label: txt.clone(),
-                        text: format!("{}！摸鱼也要注意节奏", txt),
-                        enabled: true,
-                    });
-                    st.custom_rem_input.clear();
-                    st.rem_page = ((st.cfg.reminders.len() + 3) / 4).saturating_sub(1);
-                    st.status_msg = format!("已添加提醒「{}」", txt);
-                }
-            }
-            _ => {}
-        },
         WorkSettingsHit::AdjustReminderInterval(dir) => {
             st.cfg.reminder_interval_mins =
                 step_choice(st.cfg.reminder_interval_mins, &REMINDER_STEPS, dir);
@@ -2375,7 +2373,13 @@ pub fn apply_work_settings_hit(st: &mut WorkSettingsState, hit: WorkSettingsHit)
             }
         }
         WorkSettingsHit::DeleteReminder(idx) => {
-            if idx >= 5 && idx < st.cfg.reminders.len() {
+            let can_delete = st
+                .cfg
+                .reminders
+                .get(idx)
+                .map(|r| matches!(r.kind, ReminderKind::Custom))
+                .unwrap_or(false);
+            if can_delete {
                 st.cfg.reminders.remove(idx);
                 let total_pages = ((st.cfg.reminders.len() + 3) / 4).max(1);
                 if st.rem_page >= total_pages {
@@ -2408,19 +2412,6 @@ pub fn apply_work_settings_hit(st: &mut WorkSettingsState, hit: WorkSettingsHit)
     SettingsAction::Stay
 }
 
-fn add_or_enable_knock(cfg: &mut WorkModeConfig, label: &str) {
-    if let Some(existing) = cfg.knock_items.iter_mut().find(|it| it.label == label) {
-        existing.enabled = true;
-    } else {
-        cfg.knock_items.push(KnockItem {
-            label: label.to_string(),
-            amount: 1.0,
-            is_salary: false,
-            enabled: true,
-        });
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2449,12 +2440,8 @@ mod tests {
         assert_eq!(hit_test_clock(hx, hy, true), ClockHit::ToggleHeroMode);
         assert_eq!(hit_test_clock(hx, hy, false), ClockHit::BackWeather);
 
-        let (rx, ry) = center(clock_reminder_rect());
-        assert_eq!(hit_test_clock(rx, ry, true), ClockHit::CycleReminder);
-        assert_eq!(hit_test_clock(rx, ry, false), ClockHit::BackWeather);
-
-        let (px, py) = center(clock_pet_stage_rect());
-        assert_eq!(hit_test_clock(px, py, true), ClockHit::ManualKnock);
+        let (px, py) = center(clock_gif_stage_rect());
+        assert_eq!(hit_test_clock(px, py, true), ClockHit::GifTap);
         assert_eq!(hit_test_clock(px, py, false), ClockHit::BackWeather);
     }
 

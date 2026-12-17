@@ -44,6 +44,66 @@ pub(crate) const PAPER: u8 = 255; // #FFFFFF pure white
 pub(crate) const MARGIN: f32 = 22.0;
 pub(crate) const CONTENT_W: f32 = WIDTH as f32 - 2.0 * MARGIN; // 714.0
 
+/// Physical canvas mapping: the whole UI keeps using the 758x1024 logical layout,
+/// but drawing is rasterized directly at the detected physical resolution.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct UiMetrics {
+    pub scale: f32,
+    pub off_x: f32,
+    pub off_y: f32,
+    pub phys_w: u32,
+    pub phys_h: u32,
+}
+
+static UI_METRICS: OnceLock<UiMetrics> = OnceLock::new();
+
+fn detect_ui_metrics() -> UiMetrics {
+    let fallback = UiMetrics {
+        scale: 1.0,
+        off_x: 0.0,
+        off_y: 0.0,
+        phys_w: WIDTH,
+        phys_h: HEIGHT,
+    };
+    #[cfg(unix)]
+    {
+        if let Ok(file) = OpenOptions::new().read(true).write(true).open(FB_PATH) {
+            let layout = query_fb_layout(&file);
+            if layout.fb_w > 0 && layout.fb_h > 0 {
+                let scale = (layout.fb_w as f32 / WIDTH as f32)
+                    .min(layout.fb_h as f32 / HEIGHT as f32)
+                    .max(0.1);
+                let draw_w = (WIDTH as f32 * scale).round() as u32;
+                let draw_h = (HEIGHT as f32 * scale).round() as u32;
+                let off_x = ((layout.fb_w.saturating_sub(draw_w)) as f32 * 0.5).round();
+                let off_y = ((layout.fb_h.saturating_sub(draw_h)) as f32 * 0.5).round();
+                return UiMetrics {
+                    scale,
+                    off_x,
+                    off_y,
+                    phys_w: layout.fb_w,
+                    phys_h: layout.fb_h,
+                };
+            }
+        }
+    }
+    fallback
+}
+
+pub(crate) fn ui_metrics() -> UiMetrics {
+    *UI_METRICS.get_or_init(detect_ui_metrics)
+}
+
+pub(crate) fn ui_transform() -> Transform {
+    let m = ui_metrics();
+    Transform::from_row(m.scale, 0.0, 0.0, m.scale, m.off_x, m.off_y)
+}
+
+pub(crate) fn new_screen_pixmap() -> Pixmap {
+    let m = ui_metrics();
+    Pixmap::new(m.phys_w, m.phys_h).unwrap()
+}
+
 // Dashboard tap regions (used by main.rs)
 pub const DASH_HEADER_MAX_X: u32 = 540;
 pub const DASH_HEADER_MAX_Y: u32 = 118;
@@ -55,13 +115,12 @@ pub const RECT_SEARCH_BAR: (u32, u32, u32, u32) = (168, 22, 714, 62);
 pub const RECT_MANUAL_HEADER_AND_BODY: (u32, u32, u32, u32) = (168, 22, 714, 524);
 pub const RECT_MANUAL_MIDDLE: (u32, u32, u32, u32) = (238, 22, 714, 454);
 pub const RECT_RESULTS_ONLY: (u32, u32, u32, u32) = (280, 22, 714, 412);
-pub const RECT_CLOCK_TOAST: (u32, u32, u32, u32) = (886, 22, 714, 58);
+#[allow(dead_code)]
 #[allow(dead_code)]
 pub const RECT_HERO_COUNTDOWN: (u32, u32, u32, u32) = (60, 16, 726, 298);
-pub const RECT_HERO_SALARY: (u32, u32, u32, u32) = (364, 16, 726, 102);
-pub const RECT_HERO_FULL: (u32, u32, u32, u32) = (60, 16, 726, 408);
-pub const RECT_CLOCK_REMINDER: (u32, u32, u32, u32) = (472, 16, 726, 66);
-pub const RECT_CLOCK_PET: (u32, u32, u32, u32) = (542, 16, 726, 400);
+pub const RECT_HERO_FULL: (u32, u32, u32, u32) = (58, 16, 726, 334);
+pub const RECT_CLOCK_GIF: (u32, u32, u32, u32) = (404, 16, 726, 514);
+pub const RECT_CLOCK_TOAST: (u32, u32, u32, u32) = (848, 22, 714, 56);
 pub const RECT_FS_TIMER: (u32, u32, u32, u32) = (18, 480, 260, 46);
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -71,15 +130,16 @@ pub enum FooterBtn {
     Exit,
 }
 
-#[derive(Copy, Clone, PartialEq, Eq)]
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum PartialWave {
-    /// 含灰阶的局部卡片/桌宠（比 GC16 更少闪烁）
+    /// 含灰阶的局部卡片（比 GC16 更少闪烁）
     Gl16,
-    /// 高灰阶保真局刷
-    #[allow(dead_code)]
+    /// 高灰阶保真局刷（也用于清除 A2 残影）
     Gc16,
-    /// 黑白文字/按键/圆点极速局刷（~120ms）
+    /// 黑白文字/按键/圆点极速局刷
     Du,
+    /// 黑白动画极速局刷（GIF 逐帧播放）
+    A2,
 }
 
 pub(crate) fn read_battery_cached() -> crate::weather::BatteryInfo {
@@ -245,15 +305,16 @@ pub(crate) fn fill_round_rect(
     stroke: Option<(u8, f32)>,
 ) {
     if let Some(path) = round_rect_path(x, y, w, h, r) {
+        let tf = ui_transform();
         if let Some(fv) = fill {
-            pm.fill_path(&path, &gray_paint(fv), FillRule::Winding, Transform::identity(), None);
+            pm.fill_path(&path, &gray_paint(fv), FillRule::Winding, tf, None);
         }
         if let Some((sv, sw)) = stroke {
             let st = Stroke {
                 width: sw,
                 ..Stroke::default()
             };
-            pm.stroke_path(&path, &gray_paint(sv), &st, Transform::identity(), None);
+            pm.stroke_path(&path, &gray_paint(sv), &st, tf, None);
         }
     }
 }
@@ -295,7 +356,32 @@ fn fill_hatched_round_rect(
 
 pub(crate) fn fill_rect(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, v: u8) {
     if let Some(rect) = tiny_skia::Rect::from_xywh(x, y, w.max(0.5), h.max(0.5)) {
-        pm.fill_rect(rect, &gray_paint(v), Transform::identity(), None);
+        pm.fill_rect(rect, &gray_paint(v), ui_transform(), None);
+    }
+}
+
+/// Fills an opaque axis-aligned rectangle directly in physical pixel memory.
+/// Used for large paper clears (e.g. the GIF stage) where anti-aliasing is irrelevant.
+pub(crate) fn fill_rect_fast(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, v: u8) {
+    let m = ui_metrics();
+    let pm_w = pm.width();
+    let pm_h = pm.height();
+    let px0 = ((m.off_x + x * m.scale).floor() as i32).clamp(0, pm_w as i32) as u32;
+    let px1 = ((m.off_x + (x + w) * m.scale).ceil() as i32).clamp(px0 as i32, pm_w as i32) as u32;
+    let py0 = ((m.off_y + y * m.scale).floor() as i32).clamp(0, pm_h as i32) as u32;
+    let py1 = ((m.off_y + (y + h) * m.scale).ceil() as i32).clamp(py0 as i32, pm_h as i32) as u32;
+    if px1 <= px0 || py1 <= py0 {
+        return;
+    }
+    let bytes = [v, v, v, 255u8];
+    let data = pm.data_mut();
+    let row_start = px0 as usize * 4;
+    let row_end = px1 as usize * 4;
+    for row in py0..py1 {
+        let off = row as usize * pm_w as usize * 4;
+        for chunk in data[off + row_start..off + row_end].chunks_exact_mut(4) {
+            chunk.copy_from_slice(&bytes);
+        }
     }
 }
 
@@ -310,7 +396,7 @@ pub(crate) fn stroke_line(pm: &mut Pixmap, x0: f32, y0: f32, x1: f32, y1: f32, v
             line_join: LineJoin::Round,
             ..Stroke::default()
         };
-        pm.stroke_path(&path, &gray_paint(v), &st, Transform::identity(), None);
+        pm.stroke_path(&path, &gray_paint(v), &st, ui_transform(), None);
     }
 }
 
@@ -324,7 +410,7 @@ pub(crate) fn stroke_line_butt(pm: &mut Pixmap, x0: f32, y0: f32, x1: f32, y1: f
             line_cap: LineCap::Butt,
             ..Stroke::default()
         };
-        pm.stroke_path(&path, &gray_paint(v), &st, Transform::identity(), None);
+        pm.stroke_path(&path, &gray_paint(v), &st, ui_transform(), None);
     }
 }
 
@@ -339,15 +425,16 @@ pub(crate) fn fill_circle(
     let mut pb = PathBuilder::new();
     pb.push_circle(cx, cy, r);
     if let Some(path) = pb.finish() {
+        let tf = ui_transform();
         if let Some(fv) = fill {
-            pm.fill_path(&path, &gray_paint(fv), FillRule::Winding, Transform::identity(), None);
+            pm.fill_path(&path, &gray_paint(fv), FillRule::Winding, tf, None);
         }
         if let Some((sv, sw)) = stroke {
             let st = Stroke {
                 width: sw,
                 ..Stroke::default()
             };
-            pm.stroke_path(&path, &gray_paint(sv), &st, Transform::identity(), None);
+            pm.stroke_path(&path, &gray_paint(sv), &st, tf, None);
         }
     }
 }
@@ -390,6 +477,11 @@ fn draw_text_raw(
     gray: u8,
     faux_bold: bool,
 ) {
+    let m = ui_metrics();
+    let logical_size = size;
+    let size = size * m.scale;
+    let x = x * m.scale + m.off_x;
+    let top_y = top_y * m.scale + m.off_y;
     let scale = PxScale::from(size);
     let scaled_main = font.as_scaled(scale);
     let scaled_fb = fallback.as_scaled(scale);
@@ -401,7 +493,7 @@ fn draw_text_raw(
 
     // Embolden strokes horizontally (and subtly vertically for large sizes) when no native bold font
     let offsets: &[(f32, f32)] = if faux_bold {
-        if size >= 30.0 {
+        if logical_size >= 30.0 {
             &[(0.0, 0.0), (1.1, 0.0), (0.0, 0.5)]
         } else {
             &[(0.0, 0.0), (0.85, 0.0)]
@@ -430,7 +522,10 @@ fn draw_text_raw(
         for &(ox_shift, oy_shift) in offsets {
             let glyph = gid.with_scale_and_position(
                 scale,
-                ab_glyph::point(cursor_x + ox_shift, baseline + oy_shift),
+                ab_glyph::point(
+                    cursor_x + ox_shift * m.scale,
+                    baseline + oy_shift * m.scale,
+                ),
             );
             if let Some(outlined) = f_ref.outline_glyph(glyph) {
                 let bounds = outlined.px_bounds();
@@ -631,7 +726,7 @@ fn draw_pin_icon(pm: &mut Pixmap, cx: f32, cy: f32, s: f32, color: u8, stroke_w:
             line_join: LineJoin::Round,
             ..Stroke::default()
         };
-        pm.stroke_path(&path, &gray_paint(color), &st, Transform::identity(), None);
+        pm.stroke_path(&path, &gray_paint(color), &st, ui_transform(), None);
     }
     fill_circle(pm, cx, cy - 0.15 * s, 0.13 * s, None, Some((color, stroke_w)));
 }
@@ -657,7 +752,7 @@ fn draw_wifi_icon(pm: &mut Pixmap, cx: f32, cy: f32, s: f32, color: u8, stroke_w
                 line_cap: LineCap::Round,
                 ..Stroke::default()
             };
-            pm.stroke_path(&path, &gray_paint(color), &st, Transform::identity(), None);
+            pm.stroke_path(&path, &gray_paint(color), &st, ui_transform(), None);
         }
     }
 }
@@ -692,7 +787,7 @@ fn draw_refresh_icon(pm: &mut Pixmap, cx: f32, cy: f32, s: f32, color: u8, strok
             line_cap: LineCap::Round,
             ..Stroke::default()
         };
-        pm.stroke_path(&path, &gray_paint(color), &st, Transform::identity(), None);
+        pm.stroke_path(&path, &gray_paint(color), &st, ui_transform(), None);
     }
     let end_ang = 315.0f32.to_radians();
     let tip_x = cx + r * end_ang.cos();
@@ -726,7 +821,7 @@ fn draw_backspace_icon(pm: &mut Pixmap, cx: f32, cy: f32, s: f32, color: u8, str
             line_join: LineJoin::Round,
             ..Stroke::default()
         };
-        pm.stroke_path(&path, &gray_paint(color), &st, Transform::identity(), None);
+        pm.stroke_path(&path, &gray_paint(color), &st, ui_transform(), None);
     }
     let xd = 0.16 * s;
     let xcx = cx + 0.18 * s;
@@ -774,7 +869,7 @@ pub(crate) fn draw_droplet_icon(pm: &mut Pixmap, cx: f32, cy: f32, s: f32, color
             line_join: LineJoin::Round,
             ..Stroke::default()
         };
-        pm.stroke_path(&path, &gray_paint(color), &st, Transform::identity(), None);
+        pm.stroke_path(&path, &gray_paint(color), &st, ui_transform(), None);
     }
 }
 
@@ -827,7 +922,7 @@ fn draw_sunrise_icon(pm: &mut Pixmap, cx: f32, cy: f32, s: f32, color: u8) {
             line_cap: LineCap::Round,
             ..Stroke::default()
         };
-        pm.stroke_path(&path, &gray_paint(color), &st, Transform::identity(), None);
+        pm.stroke_path(&path, &gray_paint(color), &st, ui_transform(), None);
     }
     stroke_line(pm, cx, hy - 0.30 * s, cx, hy - 0.44 * s, color, sw);
 }
@@ -884,14 +979,14 @@ fn draw_clean_cloud(pm: &mut Pixmap, cx: f32, cy: f32, w: f32, stroke_w: f32, fi
     pb.close();
 
     if let Some(path) = pb.finish() {
-        pm.fill_path(&path, &gray_paint(fill_v), FillRule::Winding, Transform::identity(), None);
+        pm.fill_path(&path, &gray_paint(fill_v), FillRule::Winding, ui_transform(), None);
         let st = Stroke {
             width: stroke_w,
             line_cap: LineCap::Round,
             line_join: LineJoin::Round,
             ..Stroke::default()
         };
-        pm.stroke_path(&path, &gray_paint(INK), &st, Transform::identity(), None);
+        pm.stroke_path(&path, &gray_paint(INK), &st, ui_transform(), None);
     }
 }
 
@@ -1005,7 +1100,7 @@ pub fn render_dashboard(
     status_note: Option<&str>,
     mode_tag: &str,
 ) -> Pixmap {
-    let mut pm = Pixmap::new(WIDTH, HEIGHT).unwrap();
+    let mut pm = new_screen_pixmap();
     pm.fill(Color::WHITE);
 
     let now = now_cn();
@@ -1278,7 +1373,7 @@ pub fn render_dashboard(
                         line_join: LineJoin::Round,
                         ..Stroke::default()
                     };
-                    pm.stroke_path(&path, &gray_paint(INK), &st, Transform::identity(), None);
+                    pm.stroke_path(&path, &gray_paint(INK), &st, ui_transform(), None);
                 }
 
                 // 3) Extrema highlighted nodes, bold temp & hour labels
@@ -1703,7 +1798,7 @@ fn format_coord_dms(lat: f64, lon: f64) -> String {
 }
 
 pub fn render_city_edit(fonts: &Fonts, st: &EditState) -> Pixmap {
-    let mut pm = Pixmap::new(WIDTH, HEIGHT).unwrap();
+    let mut pm = new_screen_pixmap();
     pm.fill(Color::WHITE);
 
     // Header with single clean anchor line
@@ -2072,7 +2167,6 @@ struct FbLayout {
     fb_h: u32,
     bpp: u32,
     stride_bytes: usize,
-    swapped: bool,
     invert_8bpp: bool,
 }
 
@@ -2083,7 +2177,6 @@ impl Default for FbLayout {
             fb_h: HEIGHT,
             bpp: 32,
             stride_bytes: (STRIDE_PX * 4) as usize,
-            swapped: false,
             invert_8bpp: false,
         }
     }
@@ -2173,13 +2266,11 @@ fn query_fb_layout(file: &fs::File) -> FbLayout {
     };
     let bytes_per_px = bpp / 8;
     let stride_bytes = finfo.line_length.max(vinfo.xres * bytes_per_px) as usize;
-    let swapped = vinfo.xres == HEIGHT && vinfo.yres == WIDTH;
     FbLayout {
         fb_w: vinfo.xres,
         fb_h: vinfo.yres,
         bpp,
         stride_bytes,
-        swapped,
         invert_8bpp: bpp == 8 && vinfo.grayscale == 2,
     }
 }
@@ -2189,11 +2280,62 @@ fn query_fb_layout(_file: &fs::File) -> FbLayout {
     FbLayout::default()
 }
 
+#[cfg(unix)]
+struct FbMapping {
+    ptr: *mut u8,
+    len: usize,
+}
+
+#[cfg(unix)]
+unsafe impl Send for FbMapping {}
+
+#[cfg(unix)]
+impl FbMapping {
+    fn new(file: &fs::File, len: usize) -> Option<Self> {
+        use std::os::unix::io::AsRawFd;
+        if len == 0 {
+            return None;
+        }
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED || ptr.is_null() {
+            None
+        } else {
+            Some(Self {
+                ptr: ptr as *mut u8,
+                len,
+            })
+        }
+    }
+
+    unsafe fn as_mut_slice(&self) -> &mut [u8] {
+        std::slice::from_raw_parts_mut(self.ptr, self.len)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for FbMapping {
+    fn drop(&mut self) {
+        unsafe {
+            libc::munmap(self.ptr as *mut libc::c_void, self.len);
+        }
+    }
+}
+
 struct FbDevice {
     file: Option<fs::File>,
     layout: FbLayout,
     mirror: Vec<u8>,
-    mirror_valid: bool,
+    #[cfg(unix)]
+    map: Option<FbMapping>,
 }
 
 static FB_DEV: OnceLock<Mutex<FbDevice>> = OnceLock::new();
@@ -2208,12 +2350,20 @@ fn fb_device() -> &'static Mutex<FbDevice> {
     FB_DEV.get_or_init(|| {
         let (file, layout) = open_fb_and_layout();
         let mirror_len = layout.stride_bytes.saturating_mul(layout.fb_h as usize);
-        Mutex::new(FbDevice {
+        let mut dev = FbDevice {
             file,
             layout,
             mirror: vec![255u8; mirror_len],
-            mirror_valid: false,
-        })
+            #[cfg(unix)]
+            map: None,
+        };
+        #[cfg(unix)]
+        {
+            if let Some(ref file) = dev.file {
+                dev.map = FbMapping::new(file, mirror_len);
+            }
+        }
+        Mutex::new(dev)
     })
 }
 
@@ -2224,10 +2374,16 @@ fn ensure_fb_open(dev: &mut FbDevice) {
             let need_len = layout.stride_bytes.saturating_mul(layout.fb_h as usize);
             if dev.mirror.len() != need_len {
                 dev.mirror.resize(need_len, 255u8);
-                dev.mirror_valid = false;
             }
             dev.layout = layout;
             dev.file = file;
+            #[cfg(unix)]
+            {
+                dev.map = dev
+                    .file
+                    .as_ref()
+                    .and_then(|f| FbMapping::new(f, need_len));
+            }
         }
     }
 }
@@ -2254,92 +2410,127 @@ fn write_pixel_to_slice(dst: &mut [u8], gray: u8, bpp: u32, invert_8bpp: bool) {
     }
 }
 
-/// Blits a rectangle `(src_x0, src_y0, w, h)` from `pm` into `dev.mirror` at logical
-/// screen `(dst_x0, dst_y0)` and returns hardware fb rect `(fb_top, fb_left, fb_w, fb_h)`.
-fn blit_subpixmap_to_mirror(
-    dev: &mut FbDevice,
-    pm: &Pixmap,
-    src_x0: u32,
-    src_y0: u32,
-    dst_x0: u32,
-    dst_y0: u32,
-    w: u32,
-    h: u32,
-) -> (u32, u32, u32, u32) {
-    let layout = dev.layout;
+fn copy_rect_to_buf(
+    dst: &mut [u8],
+    src: &[u8],
+    layout: FbLayout,
+    pm_w: usize,
+    px0: u32,
+    py0: u32,
+    copy_w: u32,
+    copy_h: u32,
+) {
     let bpp = layout.bpp;
     let bytes_per_px = (bpp / 8) as usize;
     let stride = layout.stride_bytes;
-    let src_w = pm.width() as usize;
-    let src = pm.data();
 
-    if !layout.swapped {
-        let fb_left = dst_x0.min(layout.fb_w.saturating_sub(1));
-        let fb_top = dst_y0.min(layout.fb_h.saturating_sub(1));
-        let copy_w = w.min(layout.fb_w - fb_left);
-        let copy_h = h.min(layout.fb_h - fb_top);
+    // Full-width 32bpp copy (whole screen): rows are contiguous on both sides.
+    if bpp == 32 && px0 == 0 && copy_w as usize == pm_w && stride == pm_w * 4 {
+        let start_src = (py0 as usize) * pm_w * 4;
+        let start_dst = (py0 as usize) * stride;
+        let n = (copy_h as usize) * stride;
+        if start_src + n <= src.len() && start_dst + n <= dst.len() {
+            dst[start_dst..start_dst + n].copy_from_slice(&src[start_src..start_src + n]);
+            return;
+        }
+    }
 
-        for r in 0..(copy_h as usize) {
-            let sy = src_y0 as usize + r;
-            let dy = fb_top as usize + r;
-            let s_row = sy * src_w * 4 + (src_x0 as usize) * 4;
-            let d_row = dy * stride + (fb_left as usize) * bytes_per_px;
-            if bpp == 32 {
-                let row_bytes = (copy_w as usize) * 4;
-                dev.mirror[d_row..d_row + row_bytes].copy_from_slice(&src[s_row..s_row + row_bytes]);
-            } else {
-                for c in 0..(copy_w as usize) {
-                    let gray = src[s_row + c * 4];
-                    let d = d_row + c * bytes_per_px;
-                    write_pixel_to_slice(&mut dev.mirror[d..d + bytes_per_px], gray, bpp, layout.invert_8bpp);
-                }
+    for r in 0..copy_h as usize {
+        let sy = py0 as usize + r;
+        let s_row = (sy * pm_w + px0 as usize) * 4;
+        let d_row = sy * stride + px0 as usize * bytes_per_px;
+        if bpp == 32 {
+            let row_bytes = copy_w as usize * 4;
+            if s_row + row_bytes <= src.len() && d_row + row_bytes <= dst.len() {
+                dst[d_row..d_row + row_bytes]
+                    .copy_from_slice(&src[s_row..s_row + row_bytes]);
             }
-        }
-        (fb_top, fb_left, copy_w, copy_h)
-    } else {
-        let copy_w = w.min(WIDTH.saturating_sub(dst_x0));
-        let copy_h = h.min(HEIGHT.saturating_sub(dst_y0));
-        if copy_w == 0 || copy_h == 0 {
-            return (0, 0, 0, 0);
-        }
-        let fb_left = dst_y0;
-        let fb_top = WIDTH - (dst_x0 + copy_w);
-        let fb_rect_w = copy_h;
-        let fb_rect_h = copy_w;
-
-        for r in 0..(copy_h as usize) {
-            let sy = src_y0 as usize + r;
-            let hx = (dst_y0 as usize) + r;
-            let s_row = sy * src_w * 4 + (src_x0 as usize) * 4;
-            for c in 0..(copy_w as usize) {
-                let px = (dst_x0 as usize) + c;
-                let hy = (WIDTH as usize) - 1 - px;
+        } else {
+            for c in 0..copy_w as usize {
                 let gray = src[s_row + c * 4];
-                let d = hy * stride + hx * bytes_per_px;
-                if d + bytes_per_px <= dev.mirror.len() {
-                    write_pixel_to_slice(&mut dev.mirror[d..d + bytes_per_px], gray, bpp, layout.invert_8bpp);
+                let d = d_row + c * bytes_per_px;
+                if d + bytes_per_px <= dst.len() {
+                    write_pixel_to_slice(
+                        &mut dst[d..d + bytes_per_px],
+                        gray,
+                        bpp,
+                        layout.invert_8bpp,
+                    );
                 }
             }
         }
-        (fb_top, fb_left, fb_rect_w, fb_rect_h)
     }
 }
 
+fn blit_physical_rect(
+    dev: &mut FbDevice,
+    pm: &Pixmap,
+    px0: u32,
+    py0: u32,
+    width: u32,
+    height: u32,
+) -> (u32, u32, u32, u32) {
+    let layout = dev.layout;
+    if layout.fb_w == 0 || layout.fb_h == 0 {
+        return (0, 0, 0, 0);
+    }
+    let px0 = px0.min(layout.fb_w - 1);
+    let py0 = py0.min(layout.fb_h - 1);
+    let copy_w = width
+        .min(layout.fb_w - px0)
+        .min(pm.width().saturating_sub(px0));
+    let copy_h = height
+        .min(layout.fb_h - py0)
+        .min(pm.height().saturating_sub(py0));
+    if copy_w == 0 || copy_h == 0 {
+        return (0, 0, 0, 0);
+    }
+    let pm_w = pm.width() as usize;
+    let src = pm.data();
+
+    // Fast path: write straight to the mmap'ed framebuffer (no mirror copy + write syscall).
+    #[cfg(unix)]
+    if let Some(ref map) = dev.map {
+        let dst = unsafe { map.as_mut_slice() };
+        copy_rect_to_buf(dst, src, layout, pm_w, px0, py0, copy_w, copy_h);
+        return (py0, px0, copy_w, copy_h);
+    }
+
+    // Fallback for platforms/device nodes where mmap is not available.
+    copy_rect_to_buf(
+        &mut dev.mirror,
+        src,
+        layout,
+        pm_w,
+        px0,
+        py0,
+        copy_w,
+        copy_h,
+    );
+    flush_mirror_rect(dev, py0, px0, copy_w, copy_h);
+    (py0, px0, copy_w, copy_h)
+}
+
 fn flush_mirror_rect(dev: &mut FbDevice, fb_top: u32, fb_left: u32, fb_w: u32, fb_h: u32) {
-    ensure_fb_open(dev);
     let stride = dev.layout.stride_bytes;
     let bytes_per_px = (dev.layout.bpp / 8) as usize;
-    if dev.mirror_valid {
+    let row_bytes = (fb_w as usize) * bytes_per_px;
+    if row_bytes == 0 || fb_h == 0 {
+        return;
+    }
+    let Some(ref mut fb) = dev.file else {
+        return;
+    };
+    if fb_left == 0 && row_bytes == stride {
         let start = (fb_top as usize) * stride;
-        let end = ((fb_top + fb_h) as usize).saturating_mul(stride).min(dev.mirror.len());
+        let end = ((fb_top + fb_h) as usize)
+            .saturating_mul(stride)
+            .min(dev.mirror.len());
         if start < end {
-            if let Some(ref mut fb) = dev.file {
-                let _ = fb.seek(SeekFrom::Start(start as u64));
-                let _ = fb.write_all(&dev.mirror[start..end]);
-            }
+            let _ = fb.seek(SeekFrom::Start(start as u64));
+            let _ = fb.write_all(&dev.mirror[start..end]);
         }
-    } else if let Some(ref mut fb) = dev.file {
-        let row_bytes = (fb_w as usize) * bytes_per_px;
+    } else {
         for r in 0..fb_h {
             let y = (fb_top + r) as usize;
             let off = y * stride + (fb_left as usize) * bytes_per_px;
@@ -2355,9 +2546,8 @@ pub fn write_framebuffer(pm: &Pixmap, mode: RefreshMode) {
     let mut guard = fb_device().lock().unwrap();
     let dev = &mut *guard;
     ensure_fb_open(dev);
-    let (fb_top, fb_left, fb_w, fb_h) = blit_subpixmap_to_mirror(dev, pm, 0, 0, 0, 0, WIDTH, HEIGHT);
-    dev.mirror_valid = true;
-    flush_mirror_rect(dev, fb_top, fb_left, fb_w, fb_h);
+    let layout = dev.layout;
+    let _ = blit_physical_rect(dev, pm, 0, 0, layout.fb_w, layout.fb_h);
 
     let mut cmd = Command::new(FBINK_BIN);
     cmd.args(["-q", "-s", "-W", "GC16", "-D", "ORDERED"]);
@@ -2388,13 +2578,26 @@ pub fn write_framebuffer_rect_wave(
         return;
     }
 
+    let m = ui_metrics();
+    let px0 = ((m.off_x + left as f32 * m.scale).floor() as i32)
+        .clamp(0, m.phys_w as i32) as u32;
+    let px1 = ((m.off_x + (left + width) as f32 * m.scale).ceil() as i32)
+        .clamp(px0 as i32, m.phys_w as i32) as u32;
+    let py0 = ((m.off_y + top as f32 * m.scale).floor() as i32)
+        .clamp(0, m.phys_h as i32) as u32;
+    let py1 = ((m.off_y + (top + height) as f32 * m.scale).ceil() as i32)
+        .clamp(py0 as i32, m.phys_h as i32) as u32;
+    let phys_w = px1.saturating_sub(px0);
+    let phys_h = py1.saturating_sub(py0);
+    if phys_w == 0 || phys_h == 0 {
+        return;
+    }
+
     let (fb_top, fb_left, fb_w, fb_h) = {
         let mut guard = fb_device().lock().unwrap();
         let dev = &mut *guard;
         ensure_fb_open(dev);
-        let rect = blit_subpixmap_to_mirror(dev, pm, left, top, left, top, width, height);
-        flush_mirror_rect(dev, rect.0, rect.1, rect.2, rect.3);
-        rect
+        blit_physical_rect(dev, pm, px0, py0, phys_w, phys_h)
     };
 
     if fb_w == 0 || fb_h == 0 {
@@ -2412,41 +2615,31 @@ pub fn write_framebuffer_rect_wave(
         PartialWave::Gc16 => {
             cmd.args(["-q", "-s", &rect_arg, "-W", "GC16", "-D", "ORDERED"]);
         }
+        PartialWave::A2 => {
+            cmd.args(["-q", "-s", &rect_arg, "-W", "A2"]);
+        }
     }
     let _ = cmd.status();
 }
 
 pub fn flash_button_feedback(fonts: &Fonts, text: &str, btn: FooterBtn) {
     let r = footer_button_rect(btn);
-    let x0 = r.x as u32;
-    let y_b0 = r.y as u32;
-    let btn_w = r.w as u32;
-    let btn_h = r.h as u32;
-
-    let mut pm = Pixmap::new(btn_w, btn_h).unwrap();
+    let mut pm = new_screen_pixmap();
     pm.fill(Color::WHITE);
     let bg = if btn == FooterBtn::Exit { 40 } else { SURFACE_KEY };
     let fg = if btn == FooterBtn::Exit { PAPER } else { INK };
-    fill_round_rect(&mut pm, 0.0, 0.0, btn_w as f32, btn_h as f32, 10.0, Some(bg), None);
-    draw_centered_bold_cjk(&mut pm, fonts, 24.0, 0.0, 0.0, btn_w as f32, btn_h as f32, text, fg);
-
-    let (fb_top, fb_left, fb_w, fb_h) = {
-        let mut guard = fb_device().lock().unwrap();
-        let dev = &mut *guard;
-        ensure_fb_open(dev);
-        let rect = blit_subpixmap_to_mirror(dev, &pm, 0, 0, x0, y_b0, btn_w, btn_h);
-        flush_mirror_rect(dev, rect.0, rect.1, rect.2, rect.3);
-        rect
-    };
-
-    if fb_w == 0 || fb_h == 0 {
-        return;
-    }
-    let rect_arg = format!("top={},left={},width={},height={}", fb_top, fb_left, fb_w, fb_h);
-    let _ = Command::new(FBINK_BIN)
-        .args(["-q", "-s", &rect_arg, "-W", "DU"])
-        .status();
+    fill_round_rect(&mut pm, r.x, r.y, r.w, r.h, 10.0, Some(bg), None);
+    draw_centered_bold_cjk(&mut pm, fonts, 24.0, r.x, r.y, r.w, r.h, text, fg);
+    write_framebuffer_rect_wave(
+        &pm,
+        r.y.floor() as u32,
+        r.x.floor() as u32,
+        r.w.ceil() as u32,
+        r.h.ceil() as u32,
+        PartialWave::Du,
+    );
 }
+
 
 // =========================================================================
 // Page 3: Full-Screen Clock & Date Dashboard
@@ -2475,7 +2668,7 @@ pub fn render_clock_dashboard_with_work(
         }
     }
 
-    let mut pm = Pixmap::new(WIDTH, HEIGHT).unwrap();
+    let mut pm = new_screen_pixmap();
     pm.fill(Color::WHITE);
 
     // 1. Top status bar
@@ -2830,10 +3023,14 @@ mod tests {
                 .unwrap()
         };
         let mut wrt = crate::work_mode::WorkRuntime::new(&wcfg, "2026-11-30");
-        wrt.stats.total_knocks = 35;
-        wrt.trigger_knock(&wcfg, fake_mon, false);
-        wrt.trigger_knock(&wcfg, fake_mon, false);
-        wrt.trigger_knock(&wcfg, fake_mon, false);
+        let demo_gif = std::path::Path::new("docs/demo.gif");
+        if demo_gif.is_file() {
+            if let Ok(player) = crate::gif_stage::GifPlayer::load_file(demo_gif) {
+                wrt.gif = Some(player);
+                wrt.gif_error = None;
+        wcfg.gif_path = "demo.gif".to_string();
+            }
+        }
         wrt.trigger_next_reminder(&wcfg);
         let pm_clk_work_knock = render_clock_dashboard_with_work(
             &fonts,
@@ -2870,8 +3067,6 @@ mod tests {
         let pm_v2_offwork = crate::work_ui::render_fullscreen_reminder(&fonts, &wcfg, &wrt, fake_mon);
 
         wcfg.hero_mode = crate::work_mode::HeroMode::Countdown;
-        wcfg.pet_kind = crate::work_mode::PetKind::new("cat");
-        wrt.knock_active = false;
         wrt.dismiss_banner();
         let pm_clk_work_idle = render_clock_dashboard_with_work(
             &fonts,
@@ -2887,13 +3082,19 @@ mod tests {
 
         let mut wst = crate::work_ui::WorkSettingsState::from_config(&wcfg);
         let pm_ws_1 = crate::work_ui::render_work_settings(&fonts, &wst);
-        wst.tab = crate::work_ui::SettingsTab::PetAndText;
+        wst.tab = crate::work_ui::SettingsTab::Gif;
+        wst.gif_files = vec![
+            crate::gif_stage::GifFileInfo { name: "demo.gif".to_string(), size_bytes: 23042 },
+            crate::gif_stage::GifFileInfo { name: "capybara-loop.gif".to_string(), size_bytes: 184320 },
+            crate::gif_stage::GifFileInfo { name: "coffee-break.gif".to_string(), size_bytes: 96320 },
+        ];
+        wst.cfg.gif_path = "demo.gif".to_string();
         let pm_ws_2 = crate::work_ui::render_work_settings(&fonts, &wst);
         wst.tab = crate::work_ui::SettingsTab::Reminders;
         let pm_ws_3 = crate::work_ui::render_work_settings(&fonts, &wst);
+        wst.tab = crate::work_ui::SettingsTab::Phone;
+        let pm_ws_phone = crate::work_ui::render_work_settings(&fonts, &wst);
 
-        wcfg.pet_kind = crate::work_mode::PetKind::new("capybara");
-        wrt.trigger_knock(&wcfg, fake_mon, false);
         let pm_clk_capy = render_clock_dashboard_with_work(
             &fonts,
             "佛山市",
@@ -2902,6 +3103,22 @@ mod tests {
             Some(&crate::work_ui::ClockWorkView {
                 cfg: &wcfg,
                 runtime: &wrt,
+                now: fake_mon,
+            }),
+        );
+
+        let mut wrt_empty = wrt.clone();
+        wrt_empty.gif = None;
+        wrt_empty.gif_error = None;
+        wcfg.gif_path.clear();
+        let pm_clk_gif_empty = render_clock_dashboard_with_work(
+            &fonts,
+            "佛山市",
+            Some(&wdata),
+            false,
+            Some(&crate::work_ui::ClockWorkView {
+                cfg: &wcfg,
+                runtime: &wrt_empty,
                 now: fake_mon,
             }),
         );
@@ -2915,12 +3132,14 @@ mod tests {
             pm5.save_png(format!("{}/5_edit_empty.png", dir)).unwrap();
             pm_clk_toast.save_png(format!("{}/6_clock_toast.png", dir)).unwrap();
             pm_clk_clean.save_png(format!("{}/7_clock_clean.png", dir)).unwrap();
-            pm_clk_work_knock.save_png(format!("{}/8_clock_work_knock.png", dir)).unwrap();
-            pm_clk_work_idle.save_png(format!("{}/9_clock_work_idle_cat.png", dir)).unwrap();
+            pm_clk_work_knock.save_png(format!("{}/8_clock_work_gif.png", dir)).unwrap();
+            pm_clk_gif_empty.save_png(format!("{}/9_clock_work_gif_empty.png", dir)).unwrap();
             pm_ws_1.save_png(format!("{}/10_work_settings_schedule.png", dir)).unwrap();
-            pm_ws_2.save_png(format!("{}/11_work_settings_pet.png", dir)).unwrap();
+            pm_ws_2.save_png(format!("{}/11_work_settings_gif.png", dir)).unwrap();
             pm_ws_3.save_png(format!("{}/12_work_settings_reminders.png", dir)).unwrap();
-            pm_clk_capy.save_png(format!("{}/13_clock_capybara.png", dir)).unwrap();
+            pm_ws_phone.save_png(format!("{}/13_work_settings_phone.png", dir)).unwrap();
+            let _ = &pm_clk_capy;
+            let _ = &pm_clk_work_idle;
             pm_v2_salary.save_png(format!("{}/14_v2_salary_hero.png", dir)).unwrap();
             pm_v2_fs_direct.save_png(format!("{}/15_v2_fullscreen_kegel_direct.png", dir)).unwrap();
             pm_v2_fs_stealth.save_png(format!("{}/16_v2_fullscreen_kegel_stealth.png", dir)).unwrap();

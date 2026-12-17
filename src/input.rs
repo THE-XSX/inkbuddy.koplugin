@@ -7,10 +7,8 @@ mod imp {
     use std::time::Instant;
 
     use super::InputMsg;
+    use crate::device;
     use crate::render::{HEIGHT, WIDTH};
-
-    pub const EVENT_TOUCH: &str = "/dev/input/event1";
-    pub const EVENT_KEYS: &str = "/dev/input/event0";
 
     const EV_KEY: u16 = 0x01;
     const EV_ABS: u16 = 0x03;
@@ -44,6 +42,15 @@ mod imp {
         resolution: i32,
     }
 
+    const EVIOCGRAB: libc::c_ulong = 0x4004_4590;
+
+    fn set_evdev_grab(file: &File, grab: bool) {
+        let arg: libc::c_ulong = if grab { 1 } else { 0 };
+        unsafe {
+            libc::ioctl(file.as_raw_fd(), EVIOCGRAB as _, arg);
+        }
+    }
+
     fn get_abs_max(fd: i32, axis: u16) -> i32 {
         let mut info = InputAbsInfo::default();
         let req: libc::c_ulong = 0x8018_4540 + (axis as libc::c_ulong);
@@ -56,10 +63,20 @@ mod imp {
     }
 
     fn raw_to_screen(rx: i32, ry: i32, max_x: i32, max_y: i32) -> (u32, u32) {
-        let nx = (rx as f32) / (max_x.max(1) as f32);
-        let ny = (ry as f32) / (max_y.max(1) as f32);
-        let sx = ((1.0 - ny) * (WIDTH as f32)) as i32;
-        let sy = (nx * (HEIGHT as f32)) as i32;
+        let info = device::info();
+        let nx = ((rx as f32) / (max_x.max(1) as f32)).clamp(0.0, 1.0);
+        let ny = ((ry as f32) / (max_y.max(1) as f32)).clamp(0.0, 1.0);
+        let (sx_norm, sy_norm) = if info.touch_swap_axes {
+            let x = if info.touch_mirror_x { 1.0 - ny } else { ny };
+            let y = if info.touch_mirror_y { 1.0 - nx } else { nx };
+            (x, y)
+        } else {
+            let x = if info.touch_mirror_x { 1.0 - nx } else { nx };
+            let y = if info.touch_mirror_y { 1.0 - ny } else { ny };
+            (x, y)
+        };
+        let sx = (sx_norm * (WIDTH as f32)) as i32;
+        let sy = (sy_norm * (HEIGHT as f32)) as i32;
         (
             sx.clamp(0, (WIDTH as i32) - 1) as u32,
             sy.clamp(0, (HEIGHT as i32) - 1) as u32,
@@ -101,10 +118,11 @@ mod imp {
     where
         F: FnMut(InputMsg) -> Option<i32>,
     {
+        let dinfo = device::info().clone();
         let Ok(mut f_touch) = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NONBLOCK)
-            .open(EVENT_TOUCH)
+            .open(&dinfo.touch_path)
         else {
             return;
         };
@@ -112,8 +130,14 @@ mod imp {
         let mut f_keys = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NONBLOCK)
-            .open(EVENT_KEYS)
+            .open(&dinfo.keys_path)
             .ok();
+
+        // Grab evdev exclusively so background KOReader/Nickel does not queue InkBuddy taps
+        set_evdev_grab(&f_touch, true);
+        if let Some(ref fk) = f_keys {
+            set_evdev_grab(fk, true);
+        }
 
         let mut max_x = get_abs_max(f_touch.as_raw_fd(), ABS_MT_POSITION_X);
         if max_x <= 0 {
@@ -238,7 +262,17 @@ mod imp {
                         let t0 = Instant::now();
                         match on_msg(InputMsg::Tap(sx, sy)) {
                             Some(ms) => update_deadline(&mut next_tick_at, ms),
-                            None => return,
+                            None => {
+                                // Drain trailing finger-lift events before releasing grab to KOReader
+                                std::thread::sleep(std::time::Duration::from_millis(80));
+                                let mut discard = Vec::new();
+                                drain_events(&mut f_touch, &mut discard);
+                                set_evdev_grab(&f_touch, false);
+                                if let Some(ref fk) = f_keys {
+                                    set_evdev_grab(fk, false);
+                                }
+                                return;
+                            }
                         }
                         // Discard queued touches accumulated during slow ops (network/full flash)
                         if t0.elapsed().as_millis() >= 220 {
