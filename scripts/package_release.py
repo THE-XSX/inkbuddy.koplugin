@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Package InkBuddy release artifacts into dist/ (koplugin zip + KoboRoot.tgz)."""
+"""Package InkBuddy release artifacts into outputs/ (koplugin zip + KoboRoot.tgz)."""
 
 from pathlib import Path
 import argparse
@@ -11,11 +11,11 @@ ROOT = Path(__file__).resolve().parent.parent
 BIN_PATH = ROOT / "target" / "armv7-unknown-linux-musleabihf" / "release" / "inkbuddy"
 KOPLUGIN_SRC = ROOT / "packaging" / "koreader" / "inkbuddy.koplugin"
 KOBOROOT_SRC = ROOT / "packaging" / "koboroot"
-DIST_DIR = ROOT / "dist"
+OUT_DIR = ROOT / "outputs"
 
 
 def build_koplugin_zip(bin_bytes: bytes) -> Path:
-    out_zip = DIST_DIR / "inkbuddy.koplugin.zip"
+    out_zip = OUT_DIR / "inkbuddy.koplugin.zip"
     with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for fname in ["_meta.lua", "main.lua"]:
             data = (KOPLUGIN_SRC / fname).read_bytes().replace(b"\r\n", b"\n")
@@ -32,7 +32,7 @@ def build_koplugin_zip(bin_bytes: bytes) -> Path:
 
 
 def build_koboroot_tgz(bin_bytes: bytes) -> Path:
-    out_tgz = DIST_DIR / "KoboRoot.tgz"
+    out_tgz = OUT_DIR / "KoboRoot.tgz"
     sh_bytes = (KOBOROOT_SRC / "inkbuddy.sh").read_bytes().replace(b"\r\n", b"\n")
     nm_bytes = (KOBOROOT_SRC / "nm" / "inkbuddy").read_bytes().replace(b"\r\n", b"\n")
     mtk_so_bytes = (KOBOROOT_SRC / "mtk-handoff" / "libkobo-wmt-handoff-v2.so").read_bytes()
@@ -70,7 +70,7 @@ def build_koboroot_tgz(bin_bytes: bytes) -> Path:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Package InkBuddy Kobo releases into dist/")
+    parser = argparse.ArgumentParser(description="Package InkBuddy Kobo releases into outputs/")
     parser.add_argument("--koplugin-only", action="store_true", help="Only build inkbuddy.koplugin.zip")
     parser.add_argument("--koboroot-only", action="store_true", help="Only build KoboRoot.tgz")
     args = parser.parse_args()
@@ -81,7 +81,7 @@ def main() -> None:
             "Run: cargo build --release --target armv7-unknown-linux-musleabihf"
         )
 
-    DIST_DIR.mkdir(parents=True, exist_ok=True)
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
     bin_bytes = BIN_PATH.read_bytes()
 
     if not args.koboroot_only:

@@ -5,6 +5,7 @@
 
 # Release packages & build outputs
 /dist/
+/outputs/
 /inkbuddy.koplugin/
 *.tgz
 *.zip

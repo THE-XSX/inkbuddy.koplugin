@@ -91,9 +91,9 @@
 │       └── nm/inkbuddy        # NickelMenu 菜单入口配置
 ├── scripts/
 │   ├── sync_pets.py           # 同步 assets/pets/ 到网页端 docs/pets.js
-│   └── package_release.py     # 一键打包 dist/inkbuddy.koplugin.zip 与 dist/KoboRoot.tgz
+│   └── package_release.py     # 一键打包 outputs/inkbuddy.koplugin.zip 与 outputs/KoboRoot.tgz
 ├── docs/                      # 交互式宣传片 & GitHub Pages（index.html、pets.js、images/）
-└── dist/                      # 本地打包输出目录（.gitignore 忽略，含两个发行压缩包）
+└── outputs/                   # 本地打包输出目录（.gitignore 忽略，含两个发行压缩包）
 ```
 
 ---
@@ -135,13 +135,13 @@ target/armv7-unknown-linux-musleabihf/release/inkbuddy
 
 ### 一键打包发行包
 
-编译完成后运行打包脚本，即可在 `dist/` 下同时生成 KOReader 插件包与原生 KoboRoot 包：
+编译完成后运行打包脚本，即可在 `outputs/` 下同时生成 KOReader 插件包与原生 KoboRoot 包：
 
 ```bash
 python scripts/package_release.py
 # 产物：
-#   dist/inkbuddy.koplugin.zip
-#   dist/KoboRoot.tgz
+#   outputs/inkbuddy.koplugin.zip
+#   outputs/KoboRoot.tgz
 ```
 
 ---
